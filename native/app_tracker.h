@@ -1,5 +1,6 @@
 #pragma once
 #include "telemetry_math.h"
+#include "app_identity.h"
 #include <windows.h>
 #include <evntrace.h>
 #include <evntcons.h>
@@ -14,6 +15,9 @@
 struct AppNetworkInfo {
     uint32_t pid = 0;
     std::wstring name;
+    std::wstring path;
+    uint64_t created = 0;
+    std::vector<WatchmanApps::Process> processes;
     uint32_t connection_count = 0;
     // Network transfer rates are KiB/s (kibibytes per second).
     double download_speed_kib_per_sec = 0.0;
@@ -62,6 +66,7 @@ enum class AppTraceSessionState {
 };
 
 struct EtwTrafficDelta {
+    uint64_t first_event = 0;
     uint64_t download_bytes = 0;
     uint64_t upload_bytes = 0;
 };
@@ -74,8 +79,7 @@ public:
     // Refresh the list of active network apps
     void Refresh(double total_system_download_bps, double total_system_upload_bps);
 
-    std::vector<AppNetworkInfo>& GetActiveAppsMutable() { return active_apps_; }
-    std::vector<AppNetworkInfo> GetActiveApps() const { return active_apps_; }
+    const std::vector<AppNetworkInfo>& GetActiveApps() const { return active_apps_; }
 
     // Check the process token. Per-app bandwidth is available only after the
     // dedicated ETW session has started or been attached.
@@ -91,7 +95,13 @@ private:
     std::vector<AppNetworkInfo> active_apps_;
     std::unordered_map<uint32_t, AppNetworkInfo> tracked_apps_;
     std::unordered_map<uint32_t, uint64_t> last_active_tick_;
-    std::unordered_map<uint32_t, std::wstring> process_name_cache_;
+    // Aggregate old generations only when Windows recycles a PID.
+    std::unordered_map<std::wstring, AppNetworkInfo> retired_;
+    std::unordered_map<std::wstring, uint64_t> retired_activity_;
+#ifdef WATCHMAN_APP_TRACKER_TESTING
+    friend struct AppFixture;
+    std::unordered_map<uint32_t, AppNetworkInfo> fixture_processes_;
+#endif
 
     std::unordered_map<uint32_t, EtwTrafficDelta> etw_pending_;
     std::mutex etw_pending_mutex_;
@@ -115,8 +125,7 @@ private:
     void ConsumeEtwEvents();
     void CloseEtwConsumerTrace();
     static VOID WINAPI EtwEventRecordCallback(PEVENT_RECORD record);
-    void AccumulateEtwTraffic(uint32_t pid, bool upload, uint64_t bytes);
+    void AccumulateEtwTraffic(uint32_t pid, bool upload, uint64_t bytes, uint64_t timestamp);
 
-    std::wstring GetProcessName(uint32_t pid);
-    void CleanCache();
+
 };

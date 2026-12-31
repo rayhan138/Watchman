@@ -28,7 +28,7 @@ int main() {
         if (!entered || owner == GetCurrentThreadId()) throw std::runtime_error("GPU initialization did not use its owner worker");
         const auto read_at = GetTickCount64();
         for (int sample = 0; sample < 1000; ++sample)
-            if (monitor->GetSnapshot().available) throw std::runtime_error("Uninitialized GPU exposed invented measurements");
+            if (monitor->GetSnapshot().Selected().available) throw std::runtime_error("Uninitialized GPU exposed invented measurements");
         if (GetTickCount64() - read_at >= 250) throw std::runtime_error("GPU snapshot reads waited for blocked discovery");
         const auto stop_at = GetTickCount64();
         monitor.reset();
@@ -36,7 +36,7 @@ int main() {
         {
             GpuMonitor failed([](const std::atomic<bool>&) { throw std::runtime_error("Owned optional discovery fault"); });
             Sleep(20);
-            if (failed.GetSnapshot().available) throw std::runtime_error("Optional discovery fault was reported as valid data");
+            if (failed.GetSnapshot().Selected().available) throw std::runtime_error("Optional discovery fault was reported as valid data");
         }
         std::cout << "GpuMonitor: owned blocked/failed startup, nonblocking reads, and joined shutdown passed\n";
         return 0;

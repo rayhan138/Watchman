@@ -55,6 +55,10 @@ void RapidTitlebarClicks() {
     using namespace MainContentLayout;
     for (float width : {460.0f, 500.0f, 560.0f, 720.0f, 1000.0f}) {
         const auto bar = GetTitlebar(width);
+        Check(bar.feedback_right - bar.feedback_left == bar.action_size &&
+            TitlebarButtonAt(width, bar.feedback_left + 16, 24) == 0 &&
+            TitlebarButtonAt(width, bar.feedback_right + 2, 24) == -1,
+            "The Feedback icon needs a full independent click target");
         const float action_left[] = {bar.globe_left, bar.gear_left, bar.theme_left, bar.minimize_left, bar.close_left};
         for (int i = 0; i < 5; ++i) {
             const int button = TitlebarButtonAt(width, action_left[i] + bar.action_size / 2, 24);
@@ -76,6 +80,24 @@ void RapidTitlebarClicks() {
     }
     for (int action : {-1, 0, 1, 2, 4, 5, 42}) Check(!IsRepeatableTitlebarButton(action),
         "Other actions must retain their double-activation protection");
+}
+
+void InlineCpuHelp() {
+    for (float width : {296.0f, 396.0f}) {
+        constexpr float left = 144.0f;
+        const auto closed = GetWarningsSettingsLayout(left, left + width, 0, 0);
+        const auto open = GetWarningsSettingsLayout(left, left + width, 0, 0, 120, 84, 60);
+        constexpr int cpu = WarningsSettingsText::cpu_rule;
+        Check(open.CpuSetupLinkTop() == closed.CpuSetupLinkTop(), "Opening setup must keep the link beside the same reading");
+        const float controls = open.compact ? open.input_left : open.toggle_left;
+        Check(open.CpuSetupLinkLeft() + 62 < controls, "Setup must leave room for the CPU controls");
+        Check(open.cpu_help_top >= open.row[cpu] + open.row_h && open.cpu_help_bottom < open.row[cpu + 1],
+            "Expanded setup must fit between the CPU and GPU rows");
+        const auto scrolled = GetWarningsSettingsLayout(left, left + width, 0, 100, 120, 84, 60);
+        Check(Near(scrolled.cpu_help_top + 100, open.cpu_help_top) &&
+              Near(scrolled.CpuSetupLinkTop() + 100, open.CpuSetupLinkTop()),
+            "Setup and its link must scroll with the CPU reading");
+    }
 }
 
 void MeasuredWarningCards() {
@@ -104,7 +126,7 @@ void MeasuredWarningCards() {
 
 int main() {
     try {
-        ThemeChoices(); RapidTitlebarClicks(); MeasuredWarningCards();
+        ThemeChoices(); RapidTitlebarClicks(); MeasuredWarningCards(); InlineCpuHelp();
         std::cout << "Settings geometry and rapid-click policy tests passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

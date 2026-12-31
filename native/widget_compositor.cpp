@@ -32,6 +32,7 @@ bool FramesMatch(const TaskbarWidgetFrame& left, const TaskbarWidgetFrame& right
     return left.mode == right.mode &&
            left.light_taskbar == right.light_taskbar &&
            left.vertical == right.vertical && left.taskbar_edge == right.taskbar_edge && left.dpi == right.dpi &&
+           left.preview_paused == right.preview_paused &&
            left.upload_text == right.upload_text &&
            left.download_text == right.download_text &&
            left.cpu_text == right.cpu_text &&
@@ -41,7 +42,7 @@ bool FramesMatch(const TaskbarWidgetFrame& left, const TaskbarWidgetFrame& right
            left.download_color == right.download_color &&
            left.cpu_color == right.cpu_color &&
            left.memory_color == right.memory_color &&
-           left.font_family == right.font_family;
+           left.font == right.font;
 }
 
 }  // namespace
@@ -103,7 +104,6 @@ void TaskbarWidgetCompositor::Reset() {
     SafeRelease(dxgi_device_);
     SafeRelease(d3d_device_);
 
-    text_format_family_.clear();
     text_format_size_ = 0.0f;
     hwnd_ = nullptr;
 }
@@ -180,7 +180,7 @@ bool TaskbarWidgetCompositor::CreateDeviceResources(HWND hwnd) {
 
     hr = bundled_fonts_.Initialize(dwrite_factory_);
     if (FAILED(hr)) return Fail(hr);
-    if (!EnsureTextFormat(L"", 11.0f)) return Fail(last_error_);
+    if (!EnsureTextFormat(TaskbarAppearance::Font::JetBrainsMono, 11.0f, 96)) return Fail(last_error_);
 
     hr = DCompositionCreateDevice(
         dxgi_device_,
@@ -278,20 +278,23 @@ bool TaskbarWidgetCompositor::EnsureRenderTarget(UINT width, UINT height) {
     return SUCCEEDED(committed);
 }
 
-bool TaskbarWidgetCompositor::EnsureTextFormat(const std::wstring& font_family, float font_size) {
-    const std::wstring requested = font_family.empty() ? std::wstring(UIStyle::FONT_MONO) : font_family;
-    if (text_format_ && text_format_size_ == font_size && _wcsicmp(text_format_family_.c_str(), requested.c_str()) == 0) {
+bool TaskbarWidgetCompositor::EnsureTextFormat(TaskbarAppearance::Font font, float default_pixels, unsigned dpi) {
+    const auto typography = TaskbarWidgetLayout::GetTypography(font, default_pixels, dpi);
+    if (text_format_ && text_format_font_ == font && text_format_size_ == typography.pixels) {
         return true;
     }
 
     SafeRelease(text_format_);
-    const HRESULT hr = bundled_fonts_.CreateTextFormat(requested.c_str(), DWRITE_FONT_WEIGHT_BOLD,
-        font_size, &text_format_);
+    const auto weight = static_cast<DWRITE_FONT_WEIGHT>(typography.weight);
+    const HRESULT hr = font == TaskbarAppearance::Font::Bahnschrift
+        ? dwrite_factory_->CreateTextFormat(TaskbarWidgetLayout::bahnschrift_family, nullptr, weight,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, typography.pixels, L"", &text_format_)
+        : bundled_fonts_.CreateTextFormat(UIStyle::FONT_MONO, weight, typography.pixels, &text_format_);
     if (FAILED(hr)) { last_error_ = hr; return false; }
     text_format_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     text_format_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    text_format_family_ = requested;
-    text_format_size_ = font_size;
+    text_format_font_ = font;
+    text_format_size_ = typography.pixels;
     return true;
 }
 
@@ -405,8 +408,9 @@ bool TaskbarWidgetCompositor::Render(HWND hwnd, const TaskbarWidgetFrame& frame)
     if (frame_validity_.CanReuse(FramesMatch(last_frame_, frame))) {
         return true;
     }
-    const auto layout = TaskbarWidgetLayout::Get(static_cast<int>(width), static_cast<int>(height), frame.mode, frame.vertical, frame.dpi, frame.taskbar_edge);
-    if (!EnsureTextFormat(frame.font_family, layout.font_size) || !EnsureBrushes(frame))
+    auto layout = TaskbarWidgetLayout::Get(static_cast<int>(width), static_cast<int>(height), frame.mode,
+        frame.vertical, frame.dpi, frame.taskbar_edge, frame.font);
+    if (!EnsureTextFormat(frame.font, layout.font_size, frame.dpi) || !EnsureBrushes(frame))
         return Fail(last_error_);
 
     d2d_context_->BeginDraw();
@@ -445,11 +449,14 @@ bool TaskbarWidgetCompositor::Render(HWND hwnd, const TaskbarWidgetFrame& frame)
     d2d_context_->FillRectangle(full_rect, base_overlay_brush_);
     d2d_context_->FillRectangle(full_rect, guard_overlay_brush_);
 
-    if (layout.show_network) {
+    if (frame.preview_paused) {
+        DrawText(measure(L"Paused") <= static_cast<int>(width) ? L"Paused" : L"Off",
+            full_rect, DWRITE_TEXT_ALIGNMENT_CENTER, value_brush_, shadow_brush_);
+    } else if (layout.show_network) {
         draw_rate(frame.upload_text, L"\u2191", layout.upload_arrow, layout.upload_value, layout.upload_unit, upload_brush_);
         draw_rate(frame.download_text, L"\u2193", layout.download_arrow, layout.download_value, layout.download_unit, download_brush_);
     }
-    if (layout.show_system) {
+    if (!frame.preview_paused && layout.show_system) {
         const auto draw_system = [&](const wchar_t* label, const std::wstring& value,
                                      TaskbarWidgetLayout::Rect label_area, const TaskbarWidgetLayout::Rect& value_area, ID2D1Brush* brush) {
             if (frame.vertical && !layout.split) {

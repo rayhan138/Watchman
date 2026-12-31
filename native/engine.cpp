@@ -41,10 +41,12 @@ bool WatchmanEngine::InitializeServices() {
     // Stop may be requested during any slow constructor. Never publish a
     // half-initialized set of services, and do not start more work after Stop.
     if (!keep_starting(InitializationStage::BeforeServices)) return false;
-    metrics_ = std::make_unique<MetricsManager>();
-    if (!keep_starting(InitializationStage::MetricsReady)) return false;
-    app_tracker_ = std::make_unique<AppTracker>();
-    if (!keep_starting(InitializationStage::AppTrackerReady)) return false;
+    if (MonitoringAllowed()) {
+        metrics_ = std::make_unique<MetricsManager>();
+        if (!keep_starting(InitializationStage::MetricsReady)) return false;
+        app_tracker_ = std::make_unique<AppTracker>();
+        if (!keep_starting(InitializationStage::AppTrackerReady)) return false;
+    }
     storage_ = std::make_unique<TrafficStorage>();
     WatchmanStartupDiagnostics::Record("history", storage_->GetProfileKind() == WatchmanHistory::Profile::Native
         ? "native-profile" : "legacy-profile");
@@ -58,7 +60,7 @@ bool WatchmanEngine::InitializeServices() {
         // changed during initialization cannot be silently lost.
         std::lock_guard<std::mutex> lock(startup_mutex_);
         if (!is_running_) return false;
-        metrics_->SetMonitoredAdapterId(requested_adapter_id_);
+        if (metrics_) metrics_->SetMonitoredAdapterId(requested_adapter_id_);
         services_ready_.store(true, std::memory_order_release);
     }
     WatchmanStartupDiagnostics::Record("backend", "ready");
@@ -133,10 +135,57 @@ void WatchmanEngine::WorkerMain() {
 }
 
 void WatchmanEngine::Stop() {
-    is_running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(wait_mutex_);
+        is_running_ = false;
+    }
     if (IsReady()) speed_tester_->CancelTest();
     wake_.notify_all();
     if (engine_thread_.joinable()) engine_thread_.join();
+}
+
+bool WatchmanEngine::MonitoringAllowed() const {
+    return GetTickCount64() / 1000 < monitoring_until_.load();
+}
+
+void WatchmanEngine::SetMonitoringSeconds(int64_t seconds) {
+    const auto now = GetTickCount64() / 1000;
+    const auto until = seconds > 0 ? now + static_cast<uint64_t>(seconds) : 0;
+    std::lock_guard<std::mutex> lock(wait_mutex_);
+    const auto previous = monitoring_until_.exchange(until);
+    if ((previous > now) != (until > now) || (!until && previous)) wake_.notify_all();
+}
+
+void WatchmanEngine::SuspendCollectors() {
+    speed_tester_->CancelTest();
+    ping_tester_->Stop();
+    // Detach under the same lock as UI access, then join sensor and ETW
+    // workers off the UI thread and outside the lock.
+    std::unique_ptr<AppTracker> tracker;
+    std::unique_ptr<MetricsManager> metrics;
+    {
+        std::lock_guard<std::mutex> lock(startup_mutex_);
+        tracker = std::move(app_tracker_);
+        metrics = std::move(metrics_);
+    }
+    tracker.reset();
+    metrics.reset();
+    last_network_counter_active_ = false;
+    last_network_adapter_index_ = 0;
+    last_total_rx_ = last_total_tx_ = 0;
+    persistence_tick_ = 0;
+    FlushPendingTraffic();
+    PublishPausedHistory();
+}
+
+void WatchmanEngine::ResumeCollectors() {
+    auto metrics = std::make_unique<MetricsManager>();
+    auto tracker = std::make_unique<AppTracker>();
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    metrics->SetMonitoredAdapterId(requested_adapter_id_);
+    metrics_ = std::move(metrics);
+    app_tracker_ = std::move(tracker);
+    network_details_refresh_requested_ = true;
 }
 
 void WatchmanEngine::EngineLoop() {
@@ -144,8 +193,20 @@ void WatchmanEngine::EngineLoop() {
 
     auto next_tick = std::chrono::steady_clock::now();
     while (is_running_) {
+        if (!MonitoringAllowed()) {
+            SuspendCollectors();
+            std::unique_lock<std::mutex> lock(wait_mutex_);
+            const auto resume = [this] { return !is_running_ || MonitoringAllowed(); };
+            if (pending_traffic_.Empty()) wake_.wait(lock, resume);
+            else wake_.wait_for(lock, std::chrono::seconds(5), resume);
+            next_tick = std::chrono::steady_clock::now();
+            continue;
+        }
+        if (!metrics_) ResumeCollectors();
+        if (!is_running_ || !MonitoringAllowed()) continue;
         // 1. Update Core Metrics
         metrics_->Update();
+        if (!MonitoringAllowed()) continue;
         // Attribute this sample to one date, not the later persistence time.
         const std::wstring sample_date = TrafficStorage::GetCurrentDateString();
         const uint64_t sample_time = static_cast<uint64_t>(time(nullptr));
@@ -174,10 +235,11 @@ void WatchmanEngine::EngineLoop() {
         double dl_speed = network_metrics.download_speed_bps;
         double ul_speed = network_metrics.upload_speed_bps;
         app_tracker_->Refresh(dl_speed, ul_speed);
+        if (!MonitoringAllowed()) continue;
 
         // 4. Accumulate app traffic. Persisting every sample is needlessly
         // expensive for a taskbar monitor, but current app speeds stay live.
-        auto active_apps = app_tracker_->GetActiveApps();
+        const auto& active_apps = app_tracker_->GetActiveApps();
         for (const auto& app : active_apps) {
             if (app.interval_download_bytes > 0 || app.interval_upload_bytes > 0) {
                 pending_traffic_.AddApp(sample_date, AppTrafficRecord{
@@ -238,7 +300,7 @@ void WatchmanEngine::EngineLoop() {
         const auto now = std::chrono::steady_clock::now();
         if (next_tick < now) next_tick = now + std::chrono::seconds(1);
         std::unique_lock<std::mutex> lock(wait_mutex_);
-        wake_.wait_until(lock, next_tick, [this] { return !is_running_.load(); });
+        wake_.wait_until(lock, next_tick, [this] { return !is_running_.load() || !MonitoringAllowed(); });
     }
 }
 
@@ -278,6 +340,25 @@ void WatchmanEngine::RefreshAppTotals(const std::wstring& date) {
     stored_app_totals_.swap(totals);
 }
 
+static TrafficHistorySnapshot SummarizeHistory(const std::vector<TrafficRecord>& history);
+
+void WatchmanEngine::PublishPausedHistory() {
+    std::vector<TrafficRecord> records;
+    const bool loaded = storage_->LoadHistory(records);
+    auto history = SummarizeHistory(records);
+    DashboardSnapshot paused{};
+    paused.history_profile_description = storage_->GetProfileDescription();
+    if (!loaded) paused.history_read_error = HistorySaveError(storage_->GetLastError());
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    paused.sample_sequence = dashboard_snapshot_.sample_sequence + 1;
+    paused.history_save_pending = dashboard_snapshot_.history_save_pending;
+    paused.history_save_error = dashboard_snapshot_.history_save_error;
+    dashboard_snapshot_ = std::move(paused);
+    network_snapshot_ = {};
+    app_activity_snapshot_ = {};
+    if (loaded) traffic_history_snapshot_ = std::move(history);
+}
+
 void WatchmanEngine::FetchSnapshots(bool refresh_persistent_data) {
     DashboardSnapshot dashboard;
     {
@@ -314,11 +395,9 @@ void WatchmanEngine::FetchSnapshots(bool refresh_persistent_data) {
 
     dashboard.disk_usage_percent = metrics_->GetDisk().percent_used;
 
-    const auto gpu = metrics_->GetGpu();
-    dashboard.gpu_available = gpu.available;
-    dashboard.gpu_usage_percent = gpu.percent_used;
-    dashboard.gpu_name = gpu.label;
-    dashboard.gpu_active_engine = gpu.active_engine;
+    dashboard.gpu = metrics_->GetGpu();
+    dashboard.gpu.MergeTemperatures(dashboard.temperatures, GetTickCount64());
+    dashboard.temperatures.gpus.clear(); // Keep provider candidates out of per-frame snapshot copies.
 
     dashboard.download_speed_bps = metrics_->GetNetwork().download_speed_bps;
     dashboard.upload_speed_bps = metrics_->GetNetwork().upload_speed_bps;
@@ -381,6 +460,8 @@ void WatchmanEngine::FetchSnapshots(bool refresh_persistent_data) {
         AppActivityItem item;
         item.name = app.name;
         item.pid = app.pid;
+        item.path = app.path;
+        item.processes = app.processes;
         item.current_download_bps = static_cast<uint64_t>(Telemetry::KibibytesToBitsPerSecond(app.download_speed_kib_per_sec));
         item.current_upload_bps = static_cast<uint64_t>(Telemetry::KibibytesToBitsPerSecond(app.upload_speed_kib_per_sec));
         const auto stored = stored_app_totals_.find(app.name);
@@ -395,14 +476,25 @@ void WatchmanEngine::FetchSnapshots(bool refresh_persistent_data) {
         item.is_running = app.is_running;
         item.last_active_seconds = app.last_active_seconds;
         item.status = app.status;
-        apps.active_apps.push_back(item);
+        apps.active_apps.push_back(std::move(item));
     }
     // Pre-sort active apps once per telemetry tick so UI frames do not re-sort on 60 FPS paints.
     std::sort(apps.active_apps.begin(),
               apps.active_apps.end(),
               AppTrafficPresentation::MostUsageFirst);
 
-    if (history_loaded) {
+    if (history_loaded) next_history = SummarizeHistory(history);
+    // No SQLite, ETW, sensor reads or sorting under the UI publication lock.
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    dashboard_snapshot_ = std::move(dashboard);
+    network_snapshot_ = std::move(network);
+    app_activity_snapshot_ = std::move(apps);
+    if (history_loaded) traffic_history_snapshot_ = std::move(next_history);
+}
+
+static TrafficHistorySnapshot SummarizeHistory(const std::vector<TrafficRecord>& history) {
+    TrafficHistorySnapshot next_history;
+    if (!history.empty()) {
         // Derive all aggregates from one checked SQLite statement/snapshot.
         // Three independent reads could disagree or disguise a partial read.
         std::map<std::wstring, std::pair<uint64_t, uint64_t>> months;
@@ -421,13 +513,7 @@ void WatchmanEngine::FetchSnapshots(bool refresh_persistent_data) {
             next_history.monthly_history.push_back({month, bytes.first, bytes.second});
         next_history.available_years.assign(years.rbegin(), years.rend());
     }
-    // No SQLite, ETW, sensor reads, allocations/sorting of app rows or history
-    // aggregation while the UI is waiting to acquire the publication mutex.
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
-    dashboard_snapshot_ = std::move(dashboard);
-    network_snapshot_ = std::move(network);
-    app_activity_snapshot_ = std::move(apps);
-    if (history_loaded) traffic_history_snapshot_ = std::move(next_history);
+    return next_history;
 }
 
 DashboardSnapshot WatchmanEngine::GetDashboardSnapshot() {
@@ -451,7 +537,7 @@ TrafficHistorySnapshot WatchmanEngine::GetTrafficHistorySnapshot() {
 }
 
 void WatchmanEngine::RunSpeedTest() {
-    if (IsReady() && is_running_) speed_tester_->StartTest();
+    if (IsReady() && is_running_ && MonitoringAllowed()) speed_tester_->StartTest();
 }
 
 void WatchmanEngine::CancelSpeedTest() {
@@ -497,7 +583,7 @@ void WatchmanEngine::SetNetworkHealthActive(bool active) {
 void WatchmanEngine::SetNetworkAdapterId(const std::wstring& adapter_id) {
     std::lock_guard<std::mutex> lock(startup_mutex_);
     requested_adapter_id_ = adapter_id;
-    if (IsReady()) metrics_->SetMonitoredAdapterId(adapter_id);
+    if (IsReady() && metrics_) metrics_->SetMonitoredAdapterId(adapter_id);
 }
 
 std::wstring WatchmanEngine::GetNetworkAdapterId() const {
@@ -506,15 +592,17 @@ std::wstring WatchmanEngine::GetNetworkAdapterId() const {
 }
 
 std::vector<InterfaceInfo> WatchmanEngine::GetNetworkAdapters() const {
-    return IsReady() ? metrics_->GetInterfaces() : std::vector<InterfaceInfo>{};
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    return IsReady() && metrics_ ? metrics_->GetInterfaces() : std::vector<InterfaceInfo>{};
 }
 
 bool WatchmanEngine::TerminateApp(uint32_t pid) {
-    return IsReady() && is_running_ && app_tracker_->TerminateApp(pid);
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    return IsReady() && is_running_ && MonitoringAllowed() && app_tracker_ && app_tracker_->TerminateApp(pid);
 }
 
 bool WatchmanEngine::RunDiagnostics() {
-    return IsReady() && is_running_ && diagnostics_runner_->Start();
+    return IsReady() && is_running_ && MonitoringAllowed() && diagnostics_runner_->Start();
 }
 
 DiagnosticsSnapshot WatchmanEngine::GetDiagnosticsSnapshot() const {

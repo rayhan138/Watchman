@@ -1,5 +1,6 @@
 #pragma once
 
+#include "taskbar_appearance.h"
 #include "taskbar_widget_mode.h"
 
 #include <algorithm>
@@ -8,8 +9,16 @@
 #include <string>
 
 namespace TaskbarWidgetLayout {
+// Match the JetBrains Mono Bold preset in the main app's v2.0.2 release.
+inline constexpr int default_font_weight = 700;
+inline constexpr wchar_t gdi_font_family[] = L"JetBrains Mono";
+inline constexpr wchar_t bahnschrift_family[] = L"Bahnschrift";
 inline constexpr int horizontal_all_width = 148;
 inline constexpr int horizontal_system_width = 62;
+// At 150% GDI scaling, Bahnschrift Light needs 44 px for MEM and 43 px for 100%.
+inline constexpr int light_system_width = 68;
+inline constexpr int light_label_width = 30;
+inline constexpr int light_value_gap = 4;
 inline constexpr int system_label_width = 24;
 inline constexpr int system_value_gap = 6;
 
@@ -87,7 +96,7 @@ inline bool IsVertical(int edge) {
 }
 
 namespace Detail {
-inline unsigned Dpi(unsigned dpi) { return dpi == 0 ? 96u : dpi; }
+constexpr unsigned Dpi(unsigned dpi) { return dpi == 0 ? 96u : dpi; }
 
 inline int Saturate(std::int64_t value) {
     return static_cast<int>((std::clamp)(value,
@@ -95,6 +104,20 @@ inline int Saturate(std::int64_t value) {
         static_cast<std::int64_t>((std::numeric_limits<int>::max)())));
 }
 } // namespace Detail
+
+struct Typography {
+    const wchar_t* gdi_family;
+    int weight;
+    float pixels;
+};
+
+constexpr Typography GetTypography(TaskbarAppearance::Font font, float default_pixels, unsigned dpi) {
+    if (font == TaskbarAppearance::Font::Bahnschrift) {
+        // GDI needs the named face to select Light from the Windows variable font.
+        return { L"Bahnschrift Light", 300, 13.0f * (Detail::Dpi(dpi) / 96.0f) };
+    }
+    return { gdi_font_family, default_font_weight, default_pixels };
+}
 
 // Logical pixels to physical pixels, rounded to nearest (ties away from zero).
 // A missing DPI uses 96; extreme inputs saturate rather than overflow.
@@ -112,20 +135,23 @@ inline bool Split(int width, unsigned dpi) {
 } // namespace Detail
 
 // Thickness is physical pixels. The long axis is not constrained by thickness.
-inline Size PreferredSize(TaskbarWidgetMode mode, bool vertical, int taskbar_thickness, unsigned dpi) {
+inline Size PreferredSize(TaskbarWidgetMode mode, bool vertical, int taskbar_thickness, unsigned dpi,
+                          TaskbarAppearance::Font font = TaskbarAppearance::Font::JetBrainsMono) {
+    const bool light = font == TaskbarAppearance::Font::Bahnschrift;
     const bool show_network = TaskbarWidgetModes::ShowsNetwork(mode);
     const bool show_system = TaskbarWidgetModes::ShowsSystem(mode);
     const auto available = (std::max)(std::int64_t{0},
         static_cast<std::int64_t>(taskbar_thickness) - (vertical ? 0 : Scale(4, dpi)));
     if (!vertical) {
-        if (available < Scale(24, dpi)) return { 0, 0 };
-        return { Scale(show_network ? (show_system ? horizontal_all_width : 84) : horizontal_system_width, dpi),
+        if (available < Scale(light ? 32 : 24, dpi)) return { 0, 0 };
+        const int system_width = light ? light_system_width : horizontal_system_width;
+        return { Scale(show_network ? (show_system ? horizontal_all_width : 84) : system_width, dpi),
             static_cast<int>((std::min)(static_cast<std::int64_t>(Scale(32, dpi)), available)) };
     }
     const int width = static_cast<int>((std::min)(static_cast<std::int64_t>(Scale(84, dpi)), available));
     // Shared number/unit bounds must fit four bold unit glyphs without moving the arrow gutter.
     if (width < Scale(show_network ? 42 : 40, dpi)) return { 0, 0 };
-    const bool split = Detail::Split(width, dpi);
+    const bool split = light || Detail::Split(width, dpi);
     const int rows = (show_network && show_system ? 4 : 2) * (split ? 2 : 1);
     return { width, Detail::Saturate(static_cast<std::int64_t>(rows) * Scale(16, dpi)
         + (show_network && show_system ? Scale(4, dpi) : 0) + std::int64_t{2} * Scale(2, dpi)) };
@@ -139,8 +165,10 @@ inline Size PreferredSize(bool network_only, bool vertical, int taskbar_thicknes
 // Rectangles are half-open physical-pixel bounds, clipped to the nonnegative
 // client size. Empty rectangles mean hidden/clipped text. Vertical block heights
 // stay fixed; horizontal rows adapt to thickness. Renderers must clip and fit text.
-inline Layout Get(int width, int height, TaskbarWidgetMode mode, bool vertical, unsigned dpi, int edge = 3) {
+inline Layout Get(int width, int height, TaskbarWidgetMode mode, bool vertical, unsigned dpi, int edge = 3,
+                  TaskbarAppearance::Font font_choice = TaskbarAppearance::Font::JetBrainsMono) {
     using Coordinate = std::int64_t;
+    const bool light = font_choice == TaskbarAppearance::Font::Bahnschrift;
     const Coordinate safe_width = (std::max)(0, width);
     const Coordinate safe_height = (std::max)(0, height);
     const Coordinate padding = Scale(2, dpi);
@@ -153,7 +181,7 @@ inline Layout Get(int width, int height, TaskbarWidgetMode mode, bool vertical, 
     result.show_network = TaskbarWidgetModes::ShowsNetwork(mode);
     result.show_system = TaskbarWidgetModes::ShowsSystem(mode);
     result.arrow_on_right = vertical && edge == 2;
-    result.split = vertical && Detail::Split(static_cast<int>(content_width), dpi);
+    result.split = vertical && (light || Detail::Split(static_cast<int>(content_width), dpi));
     const Coordinate usable = (std::max)(Coordinate{0}, content_width - 2 * side_padding);
     const int font = vertical ? (usable < Scale(48, dpi) ? 11 : 12) : 11;
     const float scale = static_cast<float>(Detail::Dpi(dpi)) / 96.0f;
@@ -194,8 +222,8 @@ inline Layout Get(int width, int height, TaskbarWidgetMode mode, bool vertical, 
             label = rect(left, top, right, top + row);
             value = rect(left, top + row, right, top + 2 * row);
         } else {
-            const Coordinate label_right = (std::min)(right, left + Scale(system_label_width, dpi));
-            const Coordinate value_left = (std::min)(right, label_right + Scale(system_value_gap, dpi));
+            const Coordinate label_right = (std::min)(right, left + Scale(light ? light_label_width : system_label_width, dpi));
+            const Coordinate value_left = (std::min)(right, label_right + Scale(light ? light_value_gap : system_value_gap, dpi));
             label = rect(left, top, label_right, top + row);
             value = rect(value_left, top, right, top + row);
         }
@@ -216,15 +244,17 @@ inline Layout Get(int width, int height, TaskbarWidgetMode mode, bool vertical, 
         }
     } else {
         const Coordinate top = (std::max)(Coordinate{0}, (safe_height - 2 * row) / 2);
+        const int system_width = light ? light_system_width : horizontal_system_width;
+        const int system_left = horizontal_all_width - system_width + 2;
         if (result.show_network) {
-            network(padding, (std::max)(padding, static_cast<Coordinate>(Scale(84, dpi)) - padding),
-                top, result.upload_arrow, result.upload_value, result.upload_unit);
-            network(padding, (std::max)(padding, static_cast<Coordinate>(Scale(84, dpi)) - padding),
-                top + row, result.download_arrow, result.download_value, result.download_unit);
+            const int network_width = result.show_system ? system_left - 4 : 84;
+            const auto rate_right = (std::max)(padding, static_cast<Coordinate>(Scale(network_width, dpi)) - padding);
+            network(padding, rate_right, top, result.upload_arrow, result.upload_value, result.upload_unit);
+            network(padding, rate_right, top + row, result.download_arrow, result.download_value, result.download_unit);
         }
         if (result.show_system) {
-            const Coordinate left = result.show_network ? Scale(88, dpi) : padding;
-            const Coordinate right = Scale(result.show_network ? horizontal_all_width - 2 : horizontal_system_width - 2, dpi);
+            const Coordinate left = result.show_network ? Scale(system_left, dpi) : padding;
+            const Coordinate right = Scale((result.show_network ? horizontal_all_width : system_width) - 2, dpi);
             system(left, right, top, result.cpu_label, result.cpu_value);
             system(left, right, top + row, result.memory_label, result.memory_value);
         }

@@ -2,7 +2,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
-#include "temperature_sensors.h"
+#include "gpu_policy.h"
+#include "app_identity.h"
 
 // 1. Dashboard Snapshot
 struct DashboardSnapshot {
@@ -21,10 +22,7 @@ struct DashboardSnapshot {
 
     float disk_usage_percent = 0.0f;
 
-    bool gpu_available = false;
-    float gpu_usage_percent = 0.0f;
-    std::wstring gpu_name;
-    std::wstring gpu_active_engine;
+    GpuMetrics gpu;
 
     double download_speed_bps = 0.0;
     double upload_speed_bps = 0.0;
@@ -96,6 +94,8 @@ struct AppActivityItem {
     bool is_running = false;
     uint64_t last_active_seconds = 0;
     std::wstring status;
+    std::wstring path;
+    std::vector<WatchmanApps::Process> processes;
 };
 
 struct AppActivitySnapshot {

@@ -3,6 +3,10 @@ trap { Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location "$PSScriptRoot/.."
+if ((Get-Content src-tauri/native-package.json -Raw | ConvertFrom-Json).version -ceq '2.0.3-rc.1') {
+    & "$PSScriptRoot/Build-ReleaseCandidate.ps1"
+    return
+}
 $versionHeader = Get-Content native/version.h -Raw
 $nativeVersion = [regex]::Match($versionHeader, '(?m)^#define WATCHMAN_VERSION_TEXT "([0-9]+\.[0-9]+\.[0-9]+)"\r?$').Groups[1].Value
 $numericVersion = @('MAJOR','MINOR','PATCH' | ForEach-Object {

@@ -29,6 +29,16 @@ void Run() {
     Check(graphics.Next() == 2000, "A later device loss starts with the prompt initial cooldown again");
 
     using namespace WatchmanWidgetRuntime;
+    RetrySchedule login;
+    uint64_t tick = 10;
+    while (tick < 5010) {
+        login.Complete({tick < 1010 ? Status::WaitingForShell : Status::WaitingForLayout, 0}, tick);
+        Check(login.Next() >= tick + 100 && login.Next() <= tick + 200,
+            "Sign-in must retry promptly while Explorer is still laying out its tray");
+        tick = login.Next();
+    }
+    login.Complete({Status::WaitingForLayout, 0}, tick);
+    Check(login.Next() == tick + 2000, "A permanently unavailable layout must back off");
     RetrySchedule shell;
     Check(shell.Due(0), "Initial attachment must not be delayed");
     uint64_t now = 0;
@@ -90,7 +100,8 @@ void Run() {
     for (float invalid : {-1.f, 101.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
         sample.ram_usage_percent = invalid;
         Check(!WatchmanLiveReadings::MemoryReady(sample, 100), "Invalid memory cannot enter text/gauge geometry");
-        sample.gpu_available = true; sample.gpu_usage_percent = invalid;
+        sample.gpu.devices.resize(1);
+        sample.gpu.devices[0].available = true; sample.gpu.devices[0].percent_used = invalid;
         Check(!WatchmanLiveReadings::GpuReady(sample), "Invalid GPU values cannot enter gauge geometry");
     }
     sample.download_speed_bps = std::numeric_limits<double>::quiet_NaN();

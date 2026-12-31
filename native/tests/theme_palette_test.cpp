@@ -86,16 +86,16 @@ void HistoryPaletteAndSystemTheme() {
 void DarkPalette() {
     const auto palette = UIStyle::GetPalette(ThemeMode::Dark);
     CheckColor(palette.Background, D2D1::ColorF(0x000000, 1.0f), "Dark background must be opaque pure black");
-    CheckColor(palette.SidebarBackground, D2D1::ColorF(0x000000, 1.0f), "Dark sidebar must be opaque pure black");
-    CheckColor(palette.CardBackground, D2D1::ColorF(0x101010, 1.0f), "Dark cards must be opaque neutral #101010");
+    CheckColor(palette.SidebarBackground, D2D1::ColorF(0x000000, 0.0f), "Dark bars must expose the gradient");
+    CheckColor(palette.CardBackground, D2D1::ColorF(0x161617, 1.0f), "Dark cards must be opaque neutral #161617");
     CheckColor(palette.CardBorder, D2D1::ColorF(0x383838, 1.0f), "Dark borders must be opaque neutral #383838");
     CheckColor(palette.TextPrimary, D2D1::ColorF(0xFFFFFF, 1.0f), "Dark primary text must be white");
-    CheckColor(palette.TextSecondary, D2D1::ColorF(0xCCCCCC, 1.0f), "Dark secondary text must be #CCCCCC");
+    CheckColor(palette.TextSecondary, D2D1::ColorF(0xB8B8C0, 1.0f), "Dark secondary text must be #B8B8C0");
     CheckColor(palette.ControlHover, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f), "Dark hover must be 8% white");
     CheckColor(palette.ControlActive, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), "Dark active must be 14% white");
-    CheckColor(palette.AccentDownload, D2D1::ColorF(0x2699FF, 1.0f), "Download must retain a bright blue accent");
-    CheckColor(palette.AccentUpload, D2D1::ColorF(0xFF801A, 1.0f), "Upload must retain an orange accent");
-    CheckColor(palette.AccentSystem, D2D1::ColorF(0x1AD966, 1.0f), "System must retain a green accent");
+    CheckColor(palette.AccentDownload, D2D1::ColorF(0x62ACFF, 1.0f), "Download must retain a bright blue accent");
+    CheckColor(palette.AccentUpload, D2D1::ColorF(0xFFA16B, 1.0f), "Upload must retain an orange accent");
+    CheckColor(palette.AccentSystem, D2D1::ColorF(0x47DBA3, 1.0f), "System must retain a green accent");
     CheckColor(palette.ActionBackground, D2D1::ColorF(0x1D4ED8, 1.0f), "Dark action buttons need a dedicated darker fill");
     Check(Contrast(palette.TextPrimary, palette.ActionBackground) >= 4.5,
         "White action button labels must meet WCAG 4.5:1 contrast");
@@ -116,14 +116,16 @@ void LightPaletteReference() {
     CheckColor(palette.Background, D2D1::ColorF(0xFFFFFF, 1.0f), "Light base must be white");
     CheckColor(palette.SidebarBackground, D2D1::ColorF(0xFFFFFF, 0.0f), "Light bars must expose the pastel background");
     CheckColor(palette.CardBackground, D2D1::ColorF(0xFFFFFF, 0.90f), "Default Light cards must be white");
-    CheckColor(palette.CardBorder, D2D1::ColorF(0x121212, 1.0f), "Light borders must match CSS");
-    CheckColor(palette.TextPrimary, D2D1::ColorF(0x000000, 1.0f), "Light primary text must match CSS");
-    CheckColor(palette.TextSecondary, D2D1::ColorF(0x333333, 1.0f), "Light secondary text must match CSS");
-    CheckColor(palette.AccentDownload, D2D1::ColorF(0x3B82F6, 1.0f), "Light download must match CSS");
-    CheckColor(palette.AccentUpload, D2D1::ColorF(0xF97316, 1.0f), "Light upload must match CSS");
-    CheckColor(palette.AccentSystem, D2D1::ColorF(0x10B981, 1.0f), "Light success must match CSS");
-    CheckColor(palette.ControlHover, D2D1::ColorF(0xFFFFFF, 0.40f), "Light hover must match CSS");
-    CheckColor(palette.ActionBackground, D2D1::ColorF(0x3B82F6, 1.0f), "Light action must match CSS");
+    CheckColor(palette.CardBorder, D2D1::ColorF(0x121212, 1.0f), "Light borders must match the window theme");
+    CheckColor(palette.TextPrimary, D2D1::ColorF(0x000000, 1.0f), "Light primary text must match the window theme");
+    CheckColor(palette.TextSecondary, D2D1::ColorF(0x57545E, 1.0f), "Light secondary text must match the window theme");
+    CheckColor(palette.AccentDownload, D2D1::ColorF(0x2767E9, 1.0f), "Light download must match the window theme");
+    CheckColor(palette.AccentUpload, D2D1::ColorF(0xE26118, 1.0f), "Light upload must match the window theme");
+    CheckColor(palette.AccentSystem, D2D1::ColorF(0x089969, 1.0f), "Light success must match the window theme");
+    CheckColor(palette.ControlHover, D2D1::ColorF(0x23172E, 0.06f), "Light hover must match the window theme");
+    CheckColor(palette.ActionBackground, D2D1::ColorF(0x2458CE, 1.0f), "Light action must match the window theme");
+    Check(Contrast(palette.Background, palette.ActionBackground) >= 4.5, "Light action labels must be legible");
+    Check(Contrast(palette.TextSecondary, palette.CardBackground) >= 4.5, "Secondary copy must be legible");
     Check(Contrast(palette.TextPrimary, palette.Background) >= 7.0, "Light primary text must have strong contrast");
     Check(UIStyle::TEXT_SMALL >= 11.0f && UIStyle::TEXT_BODY >= 12.0f,
         "Main-window type must not return to tiny labels");

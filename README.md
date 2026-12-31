@@ -9,7 +9,7 @@
 
 # Watchman
 
-**Release status:** v2.0.1 remains the public stable Latest release. v2.0.2 has passed signed Windows staging and independent upgrades from v1.0.5, v2.0.0, and v2.0.1, but is not published; promotion awaits explicit approval. [Windows acceptance evidence, staging, and the gated promotion process](migration/README.md).
+**Windows release candidate · 2.0.3-rc.1** — This review branch builds an unsigned Windows candidate based on [v2.0.2](https://github.com/rayhan138/Watchman/releases/tag/v2.0.2). For everyday use, download the [latest stable release](https://github.com/rayhan138/Watchman/releases/latest).
 
 Watchman is a lightweight Windows network monitor that helps you see what your PC is doing with your internet in real time.
 
@@ -108,7 +108,7 @@ cmake --build builds/native --config Release
 ctest --test-dir builds/native -C Release --output-on-failure
 ```
 
-For the complete installer, run `./migration/Build-Native.ps1` under PowerShell 7 with Rust/Cargo, Node/npm and network access for packaging tools. Output: `builds/staged/Watchman_2.0.2_x64-setup.exe`. This is **unsigned** until the staging workflow signs it with the existing updater key. The C++ binary embeds its logo, icon, fonts, version and CompanyName. The native signature verifier is installed beside it. Tauri's CLI runs only on the packaging host to reuse the v1 NSIS contract; it does not build the app or install WebView2.
+Run `./migration/Build-ReleaseCandidate.ps1` in PowerShell 7 with Rust, Node.js and the Windows build tools available. It builds and tests the native app, then creates `builds/staged/Watchman_2.0.3-rc.1_x64-setup.exe`. Tauri packages the Windows executable and signature verifier without a WebView2 runtime. Read the [installer checks and supported upgrade paths](migration/RELEASE_CANDIDATE.md) before testing.
 
 `src/` and `src-tauri/` retain the v1 reference implementation. Do not run the v1 build command to produce v2 artifacts.
 

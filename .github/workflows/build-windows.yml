@@ -13,14 +13,19 @@ jobs:
         with: {persist-credentials: false}
       - name: Build, test and package x64 C++ application
         run: ./migration/Build-Native.ps1
+      - name: Check candidate installer against the signed 2.0.2 baseline
+        if: hashFiles('builds/staged/Watchman_2.0.3-rc.1_x64-setup.exe') != ''
+        run: ./migration/Test-ReleaseCandidate.ps1 -UsePublishedBaseline
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-native-candidate
           path: builds/staged/*.exe
           if-no-files-found: error
       - name: Install genuine signed v1.0.5
+        if: hashFiles('builds/staged/Watchman_2.0.3-rc.1_x64-setup.exe') == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./migration/Test-LegacyInstall.ps1
       - name: Exercise native upgrade
+        if: hashFiles('builds/staged/Watchman_2.0.3-rc.1_x64-setup.exe') == ''
         run: ./migration/Test-Upgrade.ps1

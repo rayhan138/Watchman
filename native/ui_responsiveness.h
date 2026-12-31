@@ -31,6 +31,50 @@ private:
     uint64_t previous_ = 0;
 };
 
+// A short wheel animation for the active page. Fine-grained input can apply
+// immediately. The caller keeps the last drawn offset for hit testing.
+class WheelScroll {
+public:
+    float ScrollBy(float position, float change, float maximum, uint64_t now, bool animate) {
+        // Repeated notches accumulate. Reversing direction starts where the
+        // page is currently visible instead of chasing the old destination.
+        const bool same_direction = (destination_ - position) * change > 0;
+        const float base = animate && active_ && same_direction ? destination_ : position;
+        destination_ = std::clamp(base + change, 0.0f, maximum);
+        if (!animate || destination_ == position) {
+            Stop();
+            return destination_;
+        }
+        origin_ = position;
+        started_at_ = now;
+        active_ = true;
+        return position;
+    }
+
+    float Advance(float position, float maximum, uint64_t now) {
+        if (!active_) return std::clamp(position, 0.0f, maximum);
+        destination_ = std::clamp(destination_, 0.0f, maximum);
+        constexpr unsigned duration_ms = 145;
+        constexpr unsigned initial_ms = 12;
+        const uint64_t elapsed = now >= started_at_ ? now - started_at_ : duration_ms;
+        if (destination_ == position || elapsed >= duration_ms - initial_ms) {
+            Stop();
+            return destination_;
+        }
+        const float remaining = 1.0f - static_cast<float>(elapsed + initial_ms) / duration_ms;
+        return std::clamp(destination_ + (origin_ - destination_) * remaining * remaining * remaining,
+            0.0f, maximum);
+    }
+
+    bool Active() const { return active_; }
+    void Stop() { active_ = false; }
+
+private:
+    float origin_ = 0, destination_ = 0;
+    uint64_t started_at_ = 0;
+    bool active_ = false;
+};
+
 // First and recovery frames use the independent GDI renderer. Cold D3D/DWrite
 // initialization must not delay first visibility or the tray/message loop.
 // A failed GDI attempt permits an immediate GPU trial; otherwise defer the

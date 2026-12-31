@@ -32,6 +32,7 @@ struct Snapshot {
     std::array<Reading, count> readings{};
     bool scanning = true;
     bool provider_connected = false;
+    std::vector<Reading> gpus; // One preferred core sensor per provider device.
 };
 struct Candidate {
     Kind kind = Kind::Cpu;
@@ -145,7 +146,9 @@ inline int Priority(const Candidate& sensor) {
 }
 
 inline std::array<Reading, count> Select(const std::vector<Candidate>& sensors,
-                                       uint64_t sampled_at_ms, const std::wstring& source) {
+                                       uint64_t sampled_at_ms, const std::wstring& source,
+                                       std::vector<Reading>* gpus = nullptr) {
+    if (gpus) gpus->clear();
     // Choose the right sensor per physical device first, then the hottest
     // device of each kind. A cooler CPU package must not mask another CPU's
     // hottest-core fallback. The UI discloses this max-across-devices policy.
@@ -160,6 +163,9 @@ inline std::array<Reading, count> Select(const std::vector<Candidate>& sensors,
     std::array<Reading, count> readings{};
     for (const auto& entry : devices) {
         const auto& sensor = *entry.second;
+        if (gpus && sensor.kind == Kind::Gpu && gpus->size() < 64) {
+            gpus->push_back({true, sensor.celsius, sampled_at_ms, sensor.sensor_name, sensor.hardware_name, source});
+        }
         auto& reading = readings[static_cast<size_t>(sensor.kind)];
         if (!reading.available || sensor.celsius > reading.celsius) {
             reading = {true, sensor.celsius, sampled_at_ms, sensor.sensor_name, sensor.hardware_name, source};

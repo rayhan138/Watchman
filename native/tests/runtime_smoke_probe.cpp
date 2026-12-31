@@ -224,7 +224,7 @@ void ExerciseOptionalGpuIsolation() {
     const auto before = metrics.GetRam().sampled_at_ms;
     Sleep(1100);
     metrics.Update();
-    Check("Core metrics publish while optional GPU discovery is blocked", !metrics.GetGpu().available &&
+    Check("Core metrics publish while optional GPU discovery is blocked", !metrics.GetGpu().Selected().available &&
         metrics.GetRam().sample_available && metrics.GetRam().sampled_at_ms > before &&
         metrics.GetCpu().sample_available && metrics.GetUptimeSeconds() > 0);
 }

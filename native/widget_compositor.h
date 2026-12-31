@@ -9,12 +9,14 @@
 
 #include <string>
 #include "bundled_fonts.h"
+#include "taskbar_appearance.h"
 #include "taskbar_widget_mode.h"
 #include "widget_runtime.h"
 
 struct TaskbarWidgetFrame {
     TaskbarWidgetMode mode = TaskbarWidgetMode::All;
     bool light_taskbar = false;
+    bool preview_paused = false;
     bool vertical = false;
     int taskbar_edge = 0;
     unsigned dpi = 96;
@@ -27,7 +29,7 @@ struct TaskbarWidgetFrame {
     COLORREF download_color = CLR_INVALID;
     COLORREF cpu_color = CLR_INVALID;
     COLORREF memory_color = CLR_INVALID;
-    std::wstring font_family;
+    TaskbarAppearance::Font font = TaskbarAppearance::Font::JetBrainsMono;
 };
 
 // Owns the widget's GPU surface separately from the main-window renderer.
@@ -50,7 +52,7 @@ private:
     bool Fail(HRESULT error);
     bool CreateDeviceResources(HWND hwnd);
     bool EnsureRenderTarget(UINT width, UINT height);
-    bool EnsureTextFormat(const std::wstring& font_family, float font_size);
+    bool EnsureTextFormat(TaskbarAppearance::Font font, float default_pixels, unsigned dpi);
     bool EnsureBrushes(const TaskbarWidgetFrame& frame);
     void ReleaseRenderTarget();
     void ReleaseBrushes();
@@ -96,7 +98,7 @@ private:
     COLORREF brushes_download_color_ = CLR_INVALID;
     COLORREF brushes_cpu_color_ = CLR_INVALID;
     COLORREF brushes_memory_color_ = CLR_INVALID;
-    std::wstring text_format_family_;
+    TaskbarAppearance::Font text_format_font_ = TaskbarAppearance::Font::JetBrainsMono;
     float text_format_size_ = 0.0f;
 
     TaskbarWidgetFrame last_frame_;

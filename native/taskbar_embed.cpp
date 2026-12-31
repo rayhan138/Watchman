@@ -62,10 +62,8 @@ struct SavedTaskbarLayout {
     HWND widget = nullptr;
     HWND widget_parent_before = nullptr;
     LONG_PTR widget_style_before = 0;
-    WNDPROC widget_wndproc_before = nullptr;
     bool widget_state_captured = false;
     bool widget_embedded = false;
-    bool widget_subclassed = false;
 };
 
 struct Win11PlacementState {
@@ -164,51 +162,60 @@ void QueueLeftClickOrDoubleClick(POINT point) {
     g_last_left_click_time = now;
 }
 
-LRESULT CALLBACK WidgetMouseHookProc(int code, WPARAM w_param, LPARAM l_param) {
-    if (code == HC_ACTION && l_param != 0) {
-        const auto* mouse = reinterpret_cast<MSLLHOOKSTRUCT*>(l_param);
-
-        if (mouse != nullptr) {
-            switch (w_param) {
-                case WM_LBUTTONDOWN:
-                case WM_RBUTTONDOWN:
-                case WM_MBUTTONDOWN:
-                case WM_XBUTTONDOWN:
-                case WM_NCLBUTTONDOWN:
-                case WM_NCRBUTTONDOWN:
-                case WM_NCMBUTTONDOWN:
-                case WM_NCXBUTTONDOWN:
-                    CancelWidgetMenuForOutsideClick(mouse->pt);
-                    break;
-                default:
-                    break;
-            }
-        }
-
-        if (mouse != nullptr && IsPointInsideWidget(mouse->pt)) {
-            switch (w_param) {
-                case WM_RBUTTONDOWN:
-                case WM_NCRBUTTONDOWN:
-                    return 1;
-                case WM_RBUTTONUP:
-                case WM_RBUTTONDBLCLK:
-                case WM_NCRBUTTONUP:
-                case WM_NCRBUTTONDBLCLK:
-                    RequestWidgetContextMenu();
-                    return 1;
-                case WM_LBUTTONDOWN:
-                case WM_NCLBUTTONDOWN:
-                    return 1;
-                case WM_LBUTTONUP:
-                case WM_NCLBUTTONUP:
-                    QueueLeftClickOrDoubleClick(mouse->pt);
-                    return 1;
-                default:
-                    break;
-            }
-        }
+// Runs only on the hook thread. Keep the down/up pair on the same route
+// even if the pointer leaves the widget or Explorer replaces its host.
+HWND g_intercepted_left_down = nullptr;
+bool InterceptWidgetButton(WPARAM message, POINT point, HWND (WINAPI *hitTest)(POINT)) {
+    switch (message) {
+    case WM_LBUTTONDOWN:
+    case WM_NCLBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_NCRBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_NCMBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+    case WM_NCXBUTTONDOWN:
+        CancelWidgetMenuForOutsideClick(point);
+        break;
+    case WM_LBUTTONUP:
+    case WM_NCLBUTTONUP:
+        if (!g_intercepted_left_down) return false;
+        if (g_intercepted_left_down == g_input_widget.load() && IsPointInsideWidget(point))
+            QueueLeftClickOrDoubleClick(point);
+        else
+            g_last_left_click_time = 0;
+        g_intercepted_left_down = nullptr;
+        return true;
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_NCRBUTTONUP:
+    case WM_NCRBUTTONDBLCLK:
+        if (!IsPointInsideWidget(point)) return false;
+        RequestWidgetContextMenu();
+        return true;
+    default:
+        return false; // No window queries on mouse movement or scrolling.
     }
 
+    if (message == WM_LBUTTONDOWN || message == WM_NCLBUTTONDOWN) {
+        g_intercepted_left_down = nullptr;
+        // Prefer real Windows double-click delivery (CS_DBLCLKS). Swallowing
+        // all clicks here deprived Watchman of the user's foreground gesture.
+        const HWND widget = g_input_widget.load();
+        if (widget && IsPointInsideWidget(point) && hitTest(point) != widget) {
+            // Some taskbars put a shell input surface over our child window.
+            g_intercepted_left_down = widget;
+            return true;
+        }
+    }
+    g_last_left_click_time = 0;
+    return (message == WM_RBUTTONDOWN || message == WM_NCRBUTTONDOWN) && IsPointInsideWidget(point);
+}
+
+LRESULT CALLBACK WidgetMouseHookProc(int code, WPARAM w_param, LPARAM l_param) {
+    if (code == HC_ACTION && l_param &&
+        InterceptWidgetButton(w_param, reinterpret_cast<MSLLHOOKSTRUCT*>(l_param)->pt, WindowFromPoint))
+        return 1;
     return CallNextHookEx(g_mouse_hook, code, w_param, l_param);
 }
 
@@ -248,29 +255,6 @@ void EnsureWidgetMouseHook() {
     CloseHandle(thread);
 }
 
-LRESULT CALLBACK WidgetSubclassProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param) {
-    switch (message) {
-        case WM_CONTEXTMENU:
-            RequestWidgetContextMenu();
-            return 0;
-        case WM_RBUTTONDOWN:
-        case WM_NCRBUTTONDOWN:
-            return 0;
-        case WM_LBUTTONDBLCLK:
-        case WM_NCLBUTTONDBLCLK:
-            RequestWidgetHistory();
-            return 0;
-        default:
-            break;
-    }
-
-    if (g_layout.widget_subclassed && g_layout.widget == hwnd && g_layout.widget_wndproc_before != nullptr) {
-        return CallWindowProcW(g_layout.widget_wndproc_before, hwnd, message, w_param, l_param);
-    }
-
-    return DefWindowProcW(hwnd, message, w_param, l_param);
-}
-
 int RectWidth(const RECT& rect) {
     return rect.right - rect.left;
 }
@@ -292,7 +276,7 @@ bool IsClassName(HWND hwnd, const wchar_t* first, const wchar_t* second = nullpt
 bool IsOwnedWidgetHandle(HWND hwnd) {
     DWORD process = 0;
     const DWORD thread = GetWindowThreadProcessId(hwnd, &process);
-    return IsWindow(hwnd) && process == GetCurrentProcessId() && thread == GetCurrentThreadId() &&
+    return IsWindow(hwnd) && process == GetCurrentProcessId() && thread != 0 &&
         IsClassName(hwnd, L"WatchmanWidgetClass");
 }
 
@@ -385,66 +369,8 @@ bool CaptureWidgetState(HWND widget) {
     g_layout.widget = widget;
     g_layout.widget_parent_before = GetParent(widget);
     g_layout.widget_style_before = GetWindowLongPtrW(widget, GWL_STYLE);
-    g_layout.widget_wndproc_before = nullptr;
     g_layout.widget_state_captured = true;
     g_layout.widget_embedded = false;
-    g_layout.widget_subclassed = false;
-    return true;
-}
-
-bool RestoreWidgetSubclass() {
-    if (!g_layout.widget_subclassed || !IsOwnedWidgetHandle(g_layout.widget)) {
-        g_layout.widget_subclassed = false;
-        return true;
-    }
-
-    if (g_layout.widget_wndproc_before != nullptr) {
-        SetLastError(0);
-        if (SetWindowLongPtrW(
-                g_layout.widget,
-                GWLP_WNDPROC,
-                reinterpret_cast<LONG_PTR>(g_layout.widget_wndproc_before)
-            ) == 0 && GetLastError() != 0) {
-            return Fail(Status::CleanupPending, GetLastError());
-        }
-    }
-
-    g_layout.widget_subclassed = false;
-    g_layout.widget_wndproc_before = nullptr;
-    return true;
-}
-
-bool EnsureWidgetSubclassed(HWND hwnd) {
-    if (hwnd == nullptr) {
-        return false;
-    }
-
-    if (g_layout.widget_subclassed && g_layout.widget == hwnd) {
-        return true;
-    }
-
-    const auto current =
-        reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
-    if (current == WidgetSubclassProc) {
-        g_layout.widget = hwnd;
-        g_layout.widget_subclassed = true;
-        return true;
-    }
-
-    g_layout.widget_wndproc_before = current;
-    SetLastError(0);
-    const LONG_PTR result = SetWindowLongPtrW(
-        hwnd,
-        GWLP_WNDPROC,
-        reinterpret_cast<LONG_PTR>(WidgetSubclassProc)
-    );
-
-    if (result == 0 && GetLastError() != 0) {
-        return Fail(Status::AttachFailed, GetLastError());
-    }
-
-    g_layout.widget = hwnd;
-    g_layout.widget_subclassed = true;
     return true;
 }
 
@@ -499,12 +425,11 @@ void CancelWidgetMenuForOutsideClick(POINT point) {
 bool RestoreWidgetToTopLevel() {
     if (!g_layout.widget_state_captured || !IsOwnedWidgetHandle(g_layout.widget)) {
         g_layout.widget_embedded = false;
-        g_layout.widget_subclassed = false;
         return true;
     }
 
     const HWND parent = g_layout.widget_parent_before;
-    if (!g_layout.widget_embedded && !g_layout.widget_subclassed &&
+    if (!g_layout.widget_embedded &&
         GetParent(g_layout.widget) == parent &&
         GetWindowLongPtrW(g_layout.widget, GWL_STYLE) == g_layout.widget_style_before) {
         return true;
@@ -518,9 +443,6 @@ bool RestoreWidgetToTopLevel() {
         // of NULL after detaching. Validate only after restoring WS_POPUP.
     }
 
-    if (!RestoreWidgetSubclass()) {
-        return false;
-    }
     SetLastError(0);
     if (SetWindowLongPtrW(g_layout.widget, GWL_STYLE, g_layout.widget_style_before) == 0 &&
         GetLastError() != 0) {
@@ -830,10 +752,6 @@ bool EnsureWidgetEmbedded(HWND hwnd, const TaskbarHandles& handles) {
     }
 
     if (!CaptureWidgetState(hwnd)) {
-        return false;
-    }
-
-    if (!EnsureWidgetSubclassed(hwnd)) {
         return false;
     }
 
@@ -1213,6 +1131,9 @@ void tm_use_taskbar_for_test(HWND taskbar) {
     g_cached_taskbar_handles = {};
 }
 HWND tm_input_widget_for_test() { return g_input_widget.load(std::memory_order_acquire); }
+bool tm_intercept_button_for_test(WPARAM message, POINT point, HWND (WINAPI *hitTest)(POINT)) {
+    return InterceptWidgetButton(message, point, hitTest);
+}
 void tm_use_foreground_for_test(HWND foreground) { g_test_foreground = foreground; }
 void tm_fail_next_parent_for_test(DWORD error) { g_test_parent_error = error; }
 void tm_fail_next_position_for_test(DWORD error, unsigned calls_before_failure) {

@@ -54,6 +54,15 @@ int main() {
         Check(!IsWindowVisible(window.handle), "Test windows must never be visible on the desktop");
         Check(SetTimer(window.handle, 1, 10, nullptr) != 0, "Could not create background test timer");
 
+        // Simulate a foreground restriction without taking over the test desktop.
+        Window cover{CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+            0, 0, 1, 1, parent.handle, nullptr, instance, nullptr)};
+        Check(cover.handle && BringWindowToTop(cover.handle) && GetTopWindow(parent.handle) == cover.handle,
+            "Test window should start behind another window");
+        WatchmanWindowLifecycle::OpenFromWidget(window.handle, [](HWND) -> BOOL { return FALSE; });
+        Check(GetTopWindow(parent.handle) == window.handle && !(GetWindowLongPtrW(window.handle, GWL_EXSTYLE) & WS_EX_TOPMOST),
+            "Denied focus should still raise the widget destination without making it always on top");
+
         SendMessageW(window.handle, WM_CLOSE, 0, 0);
         Check(IsWindow(window.handle) && state.destroyed == 0, "X must not destroy the window");
         Check(!HasVisibleStyle(window.handle), "X must hide the main window");

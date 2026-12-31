@@ -11,10 +11,10 @@
 // The EXE is the source of truth. Neither renderer uses the system collection
 // for Watchman's own families, and the GDI fallback needs no writable font cache.
 namespace WatchmanFonts {
-inline constexpr std::array<UINT, 10> resource_ids{
+inline constexpr std::array<UINT, 11> resource_ids{
     IDR_FONT_INTER_REGULAR, IDR_FONT_INTER_MEDIUM, IDR_FONT_INTER_SEMIBOLD,
     IDR_FONT_INTER_BOLD, IDR_FONT_INTER_EXTRABOLD, IDR_FONT_NUNITO_SANS,
-    IDR_FONT_JETBRAINS_REGULAR, IDR_FONT_JETBRAINS_MEDIUM,
+    IDR_FONT_JETBRAINS_LIGHT, IDR_FONT_JETBRAINS_REGULAR, IDR_FONT_JETBRAINS_MEDIUM,
     IDR_FONT_JETBRAINS_SEMIBOLD, IDR_FONT_JETBRAINS_BOLD
 };
 
@@ -51,6 +51,8 @@ public:
     void Reset();
 
 private:
-    std::array<HANDLE, resource_ids.size()> handles_{};
+    // Only the taskbar uses a bundled face through GDI. DirectWrite
+    // loads its own complete collection on demand.
+    HANDLE taskbar_font_ = nullptr;
 };
 } // namespace WatchmanFonts

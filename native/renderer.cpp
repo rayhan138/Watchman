@@ -28,9 +28,15 @@
 #include "widget_compositor.h"
 #include "resource.h"
 #include "app_version.h"
+#ifdef WATCHMAN_INSTALLED_TEST
 #include "update.h"
+#endif
 #include "update_preferences.h"
 #include "settings_header_layout.h"
+#include "settings_layout.h"
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+#include "license_view.h"
+#endif
 #include "floating_monitor_settings_layout.h"
 #include "floating_monitor_layout.h"
 #include "taskbar_widget_layout.h"
@@ -270,7 +276,15 @@ struct DataTabLayout {
     float comparison_y = 0.0f;
     float comparison_h = 78.0f;
     float limit_y = 0.0f;
-    float limit_h = 104.0f;
+    float limit_h = 114.f;
+    D2D1_RECT_F LimitButton() const {
+        const float right = start_x + content_w - 16.f;
+        return D2D1::RectF(right - 100.f, limit_y + 64.f, right, limit_y + 98.f);
+    }
+    D2D1_RECT_F LimitField() const {
+        const auto button = LimitButton();
+        return D2D1::RectF(start_x + 16.f, button.top, button.left - 10.f, button.bottom);
+    }
 };
 
 DataTabLayout GetDataTabLayout(float render_width, float /*render_height*/) {
@@ -290,23 +304,41 @@ DataTabLayout GetDataTabLayout(float render_width, float /*render_height*/) {
     return layout;
 }
 
-D2D1_RECT_F GetDataPickerRect(const DataTabLayout& layout, bool monthly, size_t available_year_count) {
-    const float picker_width = std::min(292.0f, layout.content_w - 20.0f);
-    const float picker_x = layout.start_x + 10.0f;
+D2D1_RECT_F GetDataPeriodButton(const DataTabLayout& layout, bool monthly) {
+    const float width = monthly ? 168.0f : 104.0f;
+    const float left = layout.start_x + (layout.content_w - width) * 0.5f;
+    return D2D1::RectF(left, layout.range_y, left + width, layout.range_y + 38.0f);
+}
+
+D2D1_RECT_F GetDataPickerRect(const DataTabLayout& layout, bool monthly, size_t available_year_count,
+                             float viewport_top, float viewport_bottom) {
+    const float picker_width = std::min(304.0f, layout.content_w - 20.0f);
+    const float picker_x = layout.start_x + (layout.content_w - picker_width) * 0.5f;
     const size_t visible_years = std::min<size_t>(12, std::max<size_t>(1, available_year_count));
     const size_t year_rows = (visible_years + 2) / 3;
+    const float populated_height = monthly ? 254.0f : 310.0f + static_cast<float>(year_rows - 1) * 50.0f;
+    const float picker_height = available_year_count ? populated_height : 116.0f;
+    const auto trigger = GetDataPeriodButton(layout, monthly);
+    constexpr float gap = 10.0f;
+    const float top_limit = viewport_top + gap;
+    const float bottom_limit = std::max(top_limit, viewport_bottom - gap - picker_height);
+    const float below = trigger.bottom + gap;
+    const float above = trigger.top - gap - picker_height;
+    const float preferred = below > bottom_limit && above >= top_limit ? above : below;
+    const float picker_y = std::clamp(preferred, top_limit, bottom_limit);
+    return D2D1::RectF(picker_x, picker_y, picker_x + picker_width, picker_y + picker_height);
+}
 
-    // These dimensions mirror Watchman-main's 14px popover padding, 28px
-    // navigation buttons, 42px year cells, and 34px month pills.
-    const float picker_height = monthly
-        ? 254.0f
-        : 310.0f + static_cast<float>(year_rows - 1) * 50.0f;
-    return D2D1::RectF(
-        picker_x,
-        layout.range_y + 48.0f,
-        picker_x + picker_width,
-        layout.range_y + 48.0f + picker_height
-    );
+struct DataPickerNavigation {
+    D2D1_RECT_F previous, next, label;
+};
+
+DataPickerNavigation GetDataPickerNavigation(const D2D1_RECT_F& picker) {
+    const float top = picker.top + 68.0f;
+    const float bottom = top + 28.0f;
+    return {D2D1::RectF(picker.left + 14, top, picker.left + 42, bottom),
+            D2D1::RectF(picker.right - 42, top, picker.right - 14, bottom),
+            D2D1::RectF(picker.left + 50, top, picker.right - 50, bottom)};
 }
 
 bool IsLeapYear(int year) {
@@ -364,15 +396,15 @@ struct DashboardLayout {
     float start_y = UIStyle::TITLEBAR_HEIGHT + UIStyle::TABBAR_HEIGHT + 16.0f;
     float content_w = 0.0f;
     float gap = 16.0f;
-    float speed_h = 70.0f;
+    float speed_h = 112.0f;
     float session_y = 0.0f;
-    float session_h = 132.0f;
+    float session_h = 140.0f;
     float snapshot_y = 0.0f;
     float snapshot_h = 140.0f;
     float status_y = 0.0f;
     float status_h = 60.0f;
     float gauges_y = 0.0f;
-    float gauges_h = 134.0f;
+    float gauges_h = 156.0f;
     float network_y = 0.0f;
     float network_h = 56.0f;
     float system_y = 0.0f;
@@ -399,100 +431,19 @@ int GetTitlebarButtonAt(float render_width, int x, int y) {
 using TabbarItemLayout = MainContentLayout::TabItem;
 using TabbarLayout = MainContentLayout::Tabbar;
 
-struct SettingsModalLayout {
-    float x = 0.0f;
-    float y = 0.0f;
-    float width = 0.0f;
-    float height = 0.0f;
-    float navigation_width = 145.0f;
-};
-
-SettingsModalLayout GetSettingsModalLayout(D2D1_SIZE_F render_size) {
-    SettingsModalLayout layout;
-    layout.width = std::min(500.0f, std::max(360.0f, render_size.width - 20.0f));
-    layout.height = std::min(740.0f, std::max(460.0f, render_size.height - 20.0f));
-    layout.navigation_width = 124.0f;
-    layout.x = (render_size.width - layout.width) * 0.5f;
-    layout.y = (render_size.height - layout.height) * 0.5f;
-    return layout;
+std::array<COLORREF, TaskbarAppearance::color_count> GetTaskbarDefaultColors(bool light) {
+    if (light) return { RGB(38, 49, 58), RGB(209, 63, 131), RGB(0, 120, 212), RGB(164, 95, 0), RGB(22, 122, 56) };
+    return { RGB(255, 255, 255), RGB(240, 125, 172), RGB(99, 214, 255), RGB(243, 182, 74), RGB(134, 217, 108) };
 }
 
-// The Widgets page deliberately uses readable rows and scrolls within the
-// fixed settings dialog. This avoids compressing the controls into a height
-// that only works at one window size.
-struct WidgetsSettingsLayout {
-    float card_left = 0.0f;
-    float card_right = 0.0f;
-    float pad = 14.0f;
-    float icon_size = 32.0f;
-    float icon_glyph = 18.0f;
-    float fl_icon_size = 30.0f;
-    float fl_icon_glyph = 18.0f;
-    float icon_gap = 12.0f;
-    float toggle_w = 40.0f;
-    float toggle_h = 22.0f;
-    float thumb_r = 7.0f;
-    float toggle_inset_right = 16.0f;
-    float row_h = 48.0f;
-    float fl_row_h = 40.0f;
-    float row_gap = 0.0f;
-    float card_gap = 12.0f;
-    float title_top = 14.0f;
-    float title_h = 19.0f;
-    float title_to_row = 8.0f;
-    float bottom_pad = 14.0f;
+constexpr TaskbarWidgetMode settings_modes[] = {TaskbarWidgetMode::Network, TaskbarWidgetMode::System, TaskbarWidgetMode::All};
+constexpr TaskbarAppearance::Font settings_fonts[] = {TaskbarAppearance::Font::JetBrainsMono, TaskbarAppearance::Font::Bahnschrift};
 
-    float tb_top = 0.0f;
-    float tb_title = 0.0f;
-    float tb_r1 = 0.0f;
-    float tb_d1 = 0.0f;
-    float tb_content_title = 0.0f;
-    float tb_mode_row[3] = {};
-    float tb_mode_row_h = 34.0f;
-    float tb_bot = 0.0f;
-
-    float fl_top = 0.0f;
-    float fl_title = 0.0f;
-    float fl_row[3] = {};
-    float fl_div[2] = {};
-    float fl_details_top = 0.0f;
-    float fl_details_bot = 0.0f;
-    float fl_bot = 0.0f;
-};
-
-WidgetsSettingsLayout GetWidgetsSettingsLayout(float content_left, float content_right, float my) {
-    WidgetsSettingsLayout w;
-    w.card_left = content_left;
-    w.card_right = content_right;
-
-    // ── Taskbar Widget ──────────────────────────────────────────────
-    w.tb_top = my + 148.0f;
-    w.tb_title = w.tb_top + w.title_top;
-    w.tb_r1 = w.tb_title + w.title_h + w.title_to_row;
-    w.tb_d1 = w.tb_r1 + w.row_h;
-    w.tb_content_title = w.tb_d1 + 12.0f;
-    for (int i = 0; i < 3; ++i) {
-        w.tb_mode_row[i] = w.tb_content_title + w.title_h + 6.0f + i * w.tb_mode_row_h;
-    }
-    w.tb_bot = w.tb_mode_row[2] + w.tb_mode_row_h + w.bottom_pad;
-
-    // ── Floating Mini Monitor ───────────────────────────────────────
-    w.fl_top = w.tb_bot + w.card_gap;
-    w.fl_title = w.fl_top + w.title_top;
-    float row_y = w.fl_title + w.title_h + w.title_to_row;
-    for (int i = 0; i < 3; ++i) {
-        w.fl_row[i] = row_y;
-        if (i < 2) {
-            w.fl_div[i] = row_y + w.fl_row_h;
-            row_y = w.fl_div[i] + w.row_gap;
-        }
-    }
-    w.fl_details_top = w.fl_row[2] + w.fl_row_h + 12.0f;
-    w.fl_details_bot = w.fl_details_top + 34.0f;
-    w.fl_bot = w.fl_details_bot + w.bottom_pad;
-    return w;
+std::wstring LimitInGiB(uint64_t bytes) {
+    std::wostringstream out;
+    out << std::setprecision(10) << static_cast<double>(bytes) / (1024 * 1024 * 1024);
+    return out.str();
 }
-
 
 TabbarLayout GetTabbarLayout(float render_width) {
     return MainContentLayout::GetTabbar(render_width);
@@ -509,8 +460,34 @@ int GetTabbarItemAt(float render_width, int x) {
     return -1;
 }
 
-// The Tauri tab bar uses these five inline 24x24 SVGs.  Keep the same paths
-// here instead of substituting unrelated Fluent glyphs.
+// One set of circular arcs for the tab strip, signal tile, tools and tour.
+// The dot and the round ends remain visible at small icon sizes.
+void DrawWifiSymbol(ID2D1RenderTarget* target, D2D1_POINT_2F center, float size,
+                    ID2D1Brush* brush, float stroke) {
+    using namespace D2D1;
+    const auto dot = Point2F(center.x, center.y + size * .315f);
+    const float cap = stroke * .5f;
+    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> arcs;
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+    target->GetFactory(&factory);
+    if (!factory || FAILED(factory->CreatePathGeometry(&arcs)) || FAILED(arcs->Open(&sink))) return;
+    for (int i = 1; i <= 3; ++i) {
+        const float radius = size * .212f * i;
+        const float dx = radius * .70710678f;
+        const auto a = Point2F(dot.x - dx, dot.y - dx);
+        const auto b = Point2F(dot.x + dx, dot.y - dx);
+        sink->BeginFigure(a, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink->AddArc(ArcSegment(b, SizeF(radius, radius), 0.f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        target->FillEllipse(Ellipse(a, cap, cap), brush);
+        target->FillEllipse(Ellipse(b, cap, cap), brush);
+    }
+    if (SUCCEEDED(sink->Close())) target->DrawGeometry(arcs.Get(), brush, stroke);
+    const float r = std::max(.95f, size * .065f);
+    target->FillEllipse(Ellipse(dot, r, r), brush);
+}
+
 void DrawTauriTabIcon(
     ID2D1RenderTarget* target,
     int tab_index,
@@ -518,9 +495,9 @@ void DrawTauriTabIcon(
     float top,
     ID2D1Brush* brush
 ) {
-    constexpr float kIconSize = 14.0f;
+    constexpr float kIconSize = 15.0f;
     constexpr float kSvgSize = 24.0f;
-    constexpr float kStrokeWidth = 1.0f;
+    constexpr float kStrokeWidth = 1.25f;
     const float scale = kIconSize / kSvgSize;
     const auto point = [left, top, scale](float x, float y) {
         return D2D1::Point2F(left + x * scale, top + y * scale);
@@ -530,12 +507,6 @@ void DrawTauriTabIcon(
         const D2D1_POINT_2F b = point(right_x, bottom_y);
         return D2D1::RectF(a.x, a.y, b.x, b.y);
     };
-    const auto draw_path = [target, brush](const std::vector<D2D1_POINT_2F>& points) {
-        for (size_t index = 1; index < points.size(); ++index) {
-            target->DrawLine(points[index - 1], points[index], brush, kStrokeWidth);
-        }
-    };
-
     switch (tab_index) {
     case 0: // Dashboard: source SVG grid
         target->DrawRectangle(rect(3.0f, 3.0f, 10.0f, 12.0f), brush, kStrokeWidth);
@@ -557,11 +528,8 @@ void DrawTauriTabIcon(
         target->DrawLine(point(8.0f, 21.0f), point(16.0f, 21.0f), brush, kStrokeWidth);
         target->DrawLine(point(12.0f, 17.0f), point(12.0f, 21.0f), brush, kStrokeWidth);
         break;
-    case 3: // Network: source SVG Wi-Fi arcs, approximated as compact polylines
-        draw_path({ point(1.42f, 9.0f), point(5.5f, 6.7f), point(12.0f, 5.9f), point(18.5f, 6.7f), point(22.58f, 9.0f) });
-        draw_path({ point(5.0f, 12.55f), point(8.6f, 10.8f), point(12.0f, 10.3f), point(15.4f, 10.8f), point(19.08f, 12.55f) });
-        draw_path({ point(8.53f, 16.11f), point(10.25f, 15.3f), point(12.0f, 15.1f), point(13.75f, 15.3f), point(15.48f, 16.11f) });
-        target->FillEllipse(D2D1::Ellipse(point(12.0f, 20.0f), 0.9f, 0.9f), brush);
+    case 3:
+        DrawWifiSymbol(target, point(12,12), kIconSize - 1, brush, kStrokeWidth);
         break;
     case 4: { // Tools: exact curved outline from the Tauri wrench SVG.
         // The earlier polyline joined the SVG arc endpoints with straight
@@ -632,6 +600,9 @@ enum class VectorIcon {
     Calendar,
     Bars,
     Wifi,
+    Ethernet,
+    Vpn,
+    Offline,
     Close,
     ChevronDown,
     Undo,
@@ -669,51 +640,72 @@ void DrawVectorIcon(
 
     switch (icon) {
     case VectorIcon::Globe:
-        target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), unit * 0.37f, unit * 0.37f), brush, stroke_width);
-        target->DrawLine(p(-0.36f, 0.0f), p(0.36f, 0.0f), brush, stroke_width);
-        target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), unit * 0.15f, unit * 0.37f), brush, stroke_width);
+        target->DrawEllipse(D2D1::Ellipse(p(0, 0), unit * 0.41f, unit * 0.41f), brush, stroke_width);
+        target->DrawEllipse(D2D1::Ellipse(p(0, 0), unit * 0.17f, unit * 0.41f), brush, stroke_width);
+        target->DrawLine(p(-0.41f, 0), p(0.41f, 0), brush, stroke_width);
         break;
     case VectorIcon::Gear: {
-        ID2D1Factory* factory = nullptr;
-        ID2D1PathGeometry* geometry = nullptr;
-        ID2D1GeometrySink* sink = nullptr;
-        target->GetFactory(&factory);
+        Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+        target->GetFactory(factory.GetAddressOf());
         if (factory && SUCCEEDED(factory->CreatePathGeometry(&geometry)) && SUCCEEDED(geometry->Open(&sink))) {
-            // Flat-topped teeth and recessed roots form one continuous cog outline.
-            for (int vertex = 0; vertex < 32; ++vertex) {
-                const float angle = (static_cast<float>(vertex) - 0.5f) * 3.14159265f / 16.0f;
-                const float radius = vertex % 4 < 2 ? 0.43f : 0.32f;
-                const auto point = p(std::cos(angle) * radius, std::sin(angle) * radius);
-                if (vertex == 0) sink->BeginFigure(point, D2D1_FIGURE_BEGIN_HOLLOW);
-                else sink->AddLine(point);
+            // A fine eight-tooth outline with rounded shoulders and an open center.
+            constexpr int teeth = 8;
+            std::array<D2D1_POINT_2F, teeth * 4> corners{};
+            constexpr float offsets[] = {-0.21f, -0.135f, 0.135f, 0.21f};
+            for (int tooth = 0; tooth < teeth; ++tooth) {
+                const float center = tooth * (2.0f * 3.14159265f / teeth);
+                for (int vertex = 0; vertex < 4; ++vertex) {
+                    const float angle = center + offsets[vertex];
+                    const float radius = vertex == 1 || vertex == 2 ? 0.465f : 0.345f;
+                    corners[tooth * 4 + vertex] = p(std::cos(angle) * radius, std::sin(angle) * radius);
+                }
+            }
+            const auto round_corner = [](D2D1_POINT_2F corner, D2D1_POINT_2F neighbor) {
+                constexpr float trim = 0.36f;
+                return D2D1::Point2F(corner.x + (neighbor.x - corner.x) * trim,
+                    corner.y + (neighbor.y - corner.y) * trim);
+            };
+            for (size_t i = 0; i < corners.size(); ++i) {
+                const auto corner = corners[i];
+                const auto before = round_corner(corner, corners[(i + corners.size() - 1) % corners.size()]);
+                const auto after = round_corner(corner, corners[(i + 1) % corners.size()]);
+                if (i == 0) sink->BeginFigure(before, D2D1_FIGURE_BEGIN_HOLLOW);
+                else sink->AddLine(before);
+                sink->AddQuadraticBezier({corner, after});
             }
             sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-            if (SUCCEEDED(sink->Close())) target->DrawGeometry(geometry, brush, stroke_width);
+            if (SUCCEEDED(sink->Close())) target->DrawGeometry(geometry.Get(), brush, stroke_width);
         }
-        if (sink) sink->Release();
-        if (geometry) geometry->Release();
-        if (factory) factory->Release();
-        target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), unit * 0.13f, unit * 0.13f), brush, stroke_width);
+        target->DrawEllipse(D2D1::Ellipse(p(0, 0), unit * 0.175f, unit * 0.175f), brush, stroke_width);
         break;
     }
     case VectorIcon::Sun:
-        target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), unit * 0.20f, unit * 0.20f), brush, stroke_width);
+        target->DrawEllipse(D2D1::Ellipse(p(0, 0), unit * 0.19f, unit * 0.19f), brush, stroke_width);
         for (int index = 0; index < 8; ++index) {
             const float angle = static_cast<float>(index) * 3.14159265f / 4.0f;
             const float x = std::cos(angle);
             const float y = std::sin(angle);
-            target->DrawLine(p(x * 0.31f, y * 0.31f), p(x * 0.44f, y * 0.44f), brush, stroke_width);
+            target->DrawLine(p(x * 0.33f, y * 0.33f), p(x * 0.45f, y * 0.45f), brush, stroke_width);
         }
         break;
-    case VectorIcon::Moon:
-        draw_path({
-            p(0.10f, -0.43f), p(-0.10f, -0.40f), p(-0.27f, -0.28f),
-            p(-0.35f, -0.08f), p(-0.32f, 0.16f), p(-0.17f, 0.34f),
-            p(0.05f, 0.43f), p(0.23f, 0.35f), p(0.04f, 0.27f),
-            p(-0.09f, 0.12f), p(-0.12f, -0.08f), p(-0.05f, -0.27f),
-            p(0.10f, -0.43f)
-        });
+    case VectorIcon::Moon: {
+        Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+        target->GetFactory(factory.GetAddressOf());
+        if (!factory || FAILED(factory->CreatePathGeometry(&geometry)) || FAILED(geometry->Open(&sink))) break;
+        const auto top_tip = p(0.03f, -0.42f);
+        const auto right_tip = p(0.40f, 0.16f);
+        sink->BeginFigure(top_tip, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink->AddBezier(D2D1::BezierSegment(p(-0.22f, -0.45f), p(-0.43f, -0.25f), p(-0.43f, 0)));
+        sink->AddBezier(D2D1::BezierSegment(p(-0.43f, 0.46f), p(0.20f, 0.60f), right_tip));
+        sink->AddBezier(D2D1::BezierSegment(p(0.03f, 0.25f), p(-0.20f, -0.10f), top_tip));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (SUCCEEDED(sink->Close())) target->DrawGeometry(geometry.Get(), brush, stroke_width);
         break;
+    }
     case VectorIcon::Download:
     case VectorIcon::Upload: {
         const float direction = icon == VectorIcon::Download ? 1.0f : -1.0f;
@@ -737,10 +729,27 @@ void DrawVectorIcon(
         target->DrawLine(p(0.30f, 0.32f), p(0.30f, 0.06f), brush, stroke_width + 0.2f);
         break;
     case VectorIcon::Wifi:
-        draw_path({ p(-0.45f, -0.08f), p(-0.25f, -0.27f), p(0.0f, -0.33f), p(0.25f, -0.27f), p(0.45f, -0.08f) });
-        draw_path({ p(-0.29f, 0.10f), p(-0.14f, -0.01f), p(0.0f, -0.04f), p(0.14f, -0.01f), p(0.29f, 0.10f) });
-        draw_path({ p(-0.13f, 0.26f), p(0.0f, 0.20f), p(0.13f, 0.26f) });
-        target->FillEllipse(D2D1::Ellipse(p(0.0f, 0.37f), unit * 0.055f, unit * 0.055f), brush);
+        DrawWifiSymbol(target, p(0,0), unit, brush, stroke_width);
+        break;
+    case VectorIcon::Ethernet: {
+        // Network jack with four contact pins and the recessed cable latch.
+        target->DrawRoundedRectangle(D2D1::RoundedRect(r(-.43f,-.36f,.43f,.36f), unit*.09f,unit*.09f),brush,stroke_width);
+        for (int i=0; i<4; ++i) {
+            const float x = -.21f + i*.14f;
+            target->DrawLine(p(x,-.22f),p(x,-.065f),brush,stroke_width);
+        }
+        draw_path({p(-.28f,.09f),p(-.14f,.09f),p(-.14f,.21f),p(.14f,.21f),p(.14f,.09f),p(.28f,.09f)});
+        break;
+    }
+    case VectorIcon::Vpn:
+        draw_path({p(0,-.45f),p(.37f,-.30f),p(.36f,.04f),p(.30f,.21f),p(.18f,.33f),
+            p(0,.44f),p(-.18f,.33f),p(-.30f,.21f),p(-.36f,.04f),p(-.37f,-.30f),p(0,-.45f)});
+        target->FillEllipse(D2D1::Ellipse(p(0,-.065f),unit*.09f,unit*.09f),brush);
+        target->DrawLine(p(0,0),p(0,.15f),brush,stroke_width);
+        break;
+    case VectorIcon::Offline:
+        target->DrawEllipse(D2D1::Ellipse(p(0,0),unit*.395f,unit*.395f),brush,stroke_width);
+        target->DrawLine(p(-.28f,-.28f),p(.28f,.28f),brush,stroke_width);
         break;
     case VectorIcon::Close:
         target->DrawLine(p(-0.31f, -0.31f), p(0.31f, 0.31f), brush, stroke_width);
@@ -763,11 +772,11 @@ void DrawVectorIcon(
     }
 }
 
-DashboardLayout GetDashboardLayout(float render_width, bool network_open, bool system_open, bool hide_gauges) {
+DashboardLayout GetDashboardLayout(float render_width, bool network_open, bool system_open, bool hide_gauges, size_t gpu_rows = 0) {
     DashboardLayout layout;
     layout.start_x = std::clamp(render_width * 0.03f, 12.0f, 16.0f);
     layout.content_w = std::max(0.0f, render_width - layout.start_x * 2.0f);
-    layout.session_y = layout.start_y + (layout.speed_h + layout.gap) * 2.0f;
+    layout.session_y = layout.start_y + layout.speed_h + layout.gap;
     layout.snapshot_y = layout.session_y + layout.session_h + layout.gap;
     layout.status_y = layout.snapshot_y + layout.snapshot_h + layout.gap;
     layout.gauges_y = layout.status_y + layout.status_h + layout.gap;
@@ -779,7 +788,7 @@ DashboardLayout GetDashboardLayout(float render_width, bool network_open, bool s
     }
     layout.network_h = 56.0f + (network_open ? 9.0f * 51.0f + 10.0f : 0.0f);
     layout.system_y = layout.network_y + layout.network_h + layout.gap;
-    layout.system_h = 56.0f + (system_open ? 12.0f * 51.0f + 10.0f : 0.0f);
+    layout.system_h = 56.0f + (system_open ? (12.0f + static_cast<float>(gpu_rows)) * 51.0f + 10.0f : 0.0f);
     layout.bottom = layout.system_y + layout.system_h + 20.0f;
     return layout;
 }
@@ -815,6 +824,11 @@ NetworkTabLayout GetNetworkTabLayout(float render_width) {
     return layout;
 }
 
+D2D1_RECT_F SpeedActionBounds(const NetworkTabLayout& layout) {
+    const float right = layout.side + layout.content_w - 16.f;
+    return D2D1::RectF(right - 104.f, layout.speed_test_y + 12.f, right, layout.speed_test_y + 44.f);
+}
+
 D2D1_RECT_F GetNetworkAdapterRowRect(const NetworkTabLayout& layout) {
     return D2D1::RectF(
         layout.side + 16.0f,
@@ -830,7 +844,7 @@ bool ToolsExportUsesMonth(int period_index) {
 
 const wchar_t* ToolsExportPeriodLabel(int period_index) {
     static constexpr const wchar_t* kLabels[] = {
-        L"DAILY", L"WEEKLY", L"MONTHLY", L"YEARLY",
+        L"Daily", L"Weekly", L"Monthly", L"Yearly",
     };
     return kLabels[std::clamp(period_index, 0, 3)];
 }
@@ -985,21 +999,24 @@ std::wstring FormatSpeedTestTimestamp(uint64_t unix_seconds) {
     return stream.str();
 }
 
-std::wstring NetworkSignalLabel(const NetworkSnapshot& snapshot) {
-    if (!snapshot.is_connected) {
-        return L"OFFLINE";
-    }
+struct ConnectionBadge {
+    VectorIcon icon;
+    std::wstring title;
+    std::wstring detail;
+};
+
+ConnectionBadge GetConnectionBadge(const NetworkSnapshot& snapshot) {
+    if (!snapshot.is_connected) return {VectorIcon::Offline, L"Offline", L""};
     if (snapshot.active_adapter_type == L"Wi-Fi") {
-        if (snapshot.wifi_signal_percent >= 80) return L"EXCELLENT WI-FI";
-        if (snapshot.wifi_signal_percent >= 60) return L"GOOD WI-FI";
-        if (snapshot.wifi_signal_percent >= 40) return L"FAIR WI-FI";
-        if (snapshot.wifi_signal_percent > 0) return L"WEAK WI-FI";
-        return L"WI-FI";
+        const auto signal = snapshot.wifi_signal_percent;
+        if (!signal) return {VectorIcon::Wifi, L"Wi-Fi", L"Connected"};
+        const auto* quality = signal >= 80 ? L"Excellent" : signal >= 60 ? L"Good" :
+                              signal >= 40 ? L"Fair" : L"Weak";
+        return {VectorIcon::Wifi, quality, std::to_wstring(signal) + L"% signal"};
     }
-    if (snapshot.active_adapter_type == L"Ethernet") {
-        return L"WIRED";
-    }
-    return L"CONNECTED";
+    if (snapshot.active_adapter_type == L"Ethernet") return {VectorIcon::Ethernet, L"Ethernet", L"Connected"};
+    if (snapshot.active_adapter_type == L"VPN") return {VectorIcon::Vpn, L"VPN", L"Connected"};
+    return {VectorIcon::Globe, L"Connected", L""};
 }
 
 struct DashboardUsageTotals {
@@ -1079,7 +1096,7 @@ const wchar_t* DashboardUsagePeriodLabel(int period_index) {
 }
 
 float DashboardUsageChipWidth(int period_index) {
-    return period_index == 0 ? 60.0f : 88.0f;
+    return period_index == 0 ? 76.0f : 106.0f;
 }
 
 std::wstring TruncateDashboardText(const std::wstring& value, size_t maximum_length = 42) {
@@ -1152,11 +1169,8 @@ std::wstring FormatSourcePercentage(double value) {
 }  // namespace
 
 AppRenderer::AppRenderer() {
+    RefreshAnimationPreference();
     palette_ = UIStyle::GetPalette(current_theme_);
-    // Pre-fill hist_snap.history with zeros
-    for (int i = 0; i < 60; ++i) {
-        speed_history_.push_back({ 0.0, 0.0 });
-    }
 }
 
 AppRenderer::~AppRenderer() {
@@ -1202,10 +1216,6 @@ HRESULT AppRenderer::Initialize(HWND hwnd) {
 void AppRenderer::DrawMainGraphicsFallback(HWND hwnd) {
     // No D2D, DWrite, bundled-font or GPU dependency. A deliberately opened
     // dashboard should explain failure, not leave a featureless white HWND.
-    if (data_limit_edit_ && IsWindowVisible(data_limit_edit_)) {
-        main_editor_suspended_ = true;
-        ShowWindow(data_limit_edit_, SW_HIDE); // Preserve the draft, do not commit/cancel an unseen edit.
-    }
     HDC dc = GetDC(hwnd);
     if (!dc) return;
     const int saved = SaveDC(dc);
@@ -1248,11 +1258,7 @@ void AppRenderer::DrawMainGraphicsFallback(HWND hwnd) {
 void AppRenderer::Cleanup() {
     widget_compositor_.reset();
     widget_composition_failed_ = false;
-    if (data_limit_edit_ && IsWindow(data_limit_edit_)) {
-        DestroyWindow(data_limit_edit_);
-    }
-    data_limit_edit_ = nullptr;
-    main_editor_suspended_ = false;
+    limit_editor_ = {};
     ReleaseDeviceResources();
     ReleaseMainDeviceIndependentResources();
     main_initialization_error_ = S_OK;
@@ -1277,6 +1283,7 @@ void AppRenderer::ReleaseMainDeviceIndependentResources() {
     if (format_chart_tick_) { format_chart_tick_->Release(); format_chart_tick_ = nullptr; }
     if (format_data_label_) { format_data_label_->Release(); format_data_label_ = nullptr; }
     if (format_dashboard_label_) { format_dashboard_label_->Release(); format_dashboard_label_ = nullptr; }
+    settings_cpu_help_text_.Reset();
     settings_sensor_setup_text_.Reset();
     settings_warning_details_text_.Reset();
     settings_warning_text_width_ = -1.0f;
@@ -1286,7 +1293,9 @@ void AppRenderer::ReleaseMainDeviceIndependentResources() {
     welcome_text_width_ = -1;
     welcome_text_page_ = -1;
     if (format_welcome_title_) { format_welcome_title_->Release(); format_welcome_title_ = nullptr; }
+    if (format_welcome_body_) { format_welcome_body_->Release(); format_welcome_body_ = nullptr; }
     if (format_welcome_button_) { format_welcome_button_->Release(); format_welcome_button_ = nullptr; }
+    settings_preview_font_.Reset();
     if (format_floating_preview_) { format_floating_preview_->Release(); format_floating_preview_ = nullptr; }
     if (settings_version_layout_) { settings_version_layout_->Release(); settings_version_layout_ = nullptr; }
     settings_version_text_width_ = settings_title_text_width_ = 0;
@@ -1332,7 +1341,7 @@ void AppRenderer::ReleaseMainDeviceIndependentResources() {
     if (format_data_range_) { format_data_range_->Release(); format_data_range_ = nullptr; }
     if (format_widget_) { format_widget_->Release(); format_widget_ = nullptr; }
     if (format_large_speed_) { format_large_speed_->Release(); format_large_speed_ = nullptr; }
-    if (format_speed_arrow_) { format_speed_arrow_->Release(); format_speed_arrow_ = nullptr; }
+    if (format_speed_label_) { format_speed_label_->Release(); format_speed_label_ = nullptr; }
     
     bundled_fonts_.Reset();
     if (dwrite_factory_) { dwrite_factory_->Release(); dwrite_factory_ = nullptr; }
@@ -1369,11 +1378,12 @@ HRESULT AppRenderer::CreateDeviceIndependentResources() {
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, UIStyle::TEXT_SMALL, &format_dashboard_note_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, UIStyle::TEXT_BODY, &format_theme_choice_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, WatchmanWelcome::title_font_size, &format_welcome_title_)) ||
+        FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_MEDIUM, WatchmanWelcome::description_size, &format_welcome_body_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, WatchmanWelcome::button_font_size, &format_welcome_button_)) ||
         FAILED(hr = create_format(UIStyle::FONT_VALUES, DWRITE_FONT_WEIGHT_EXTRA_BOLD, 22.0f, &format_dashboard_value_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, SettingsHeaderLayout::version_font_size, &format_settings_version_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_EXTRA_BOLD, 13.0f, &format_dashboard_gauge_)) ||
-        FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_EXTRA_BOLD, 12.0f, &format_data_period_)) ||
+        FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 12.0f, &format_data_period_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0f, &format_data_filter_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, &format_data_range_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 12.0f, &format_picker_title_)) ||
@@ -1391,7 +1401,7 @@ HRESULT AppRenderer::CreateDeviceIndependentResources() {
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, UIStyle::TEXT_SMALL, &format_limit_button_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 12.0f, &format_tooltip_title_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_NORMAL, 11.0f, &format_tooltip_body_)) ||
-        FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 13.0f, &format_app_header_)) ||
+        FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 16.0f, &format_app_header_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_MEDIUM, UIStyle::TEXT_BODY, &format_app_subtitle_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, UIStyle::TEXT_SMALL, &format_app_label_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_MEDIUM, UIStyle::TEXT_SMALL, &format_app_body_)) ||
@@ -1410,15 +1420,15 @@ HRESULT AppRenderer::CreateDeviceIndependentResources() {
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, UIStyle::TEXT_SMALL, &format_network_signal_label_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0f, &format_network_speed_label_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MONO, DWRITE_FONT_WEIGHT_BOLD, 13.0f, &format_network_speed_value_)) ||
-        FAILED(hr = create_format(UIStyle::FONT_MONO, DWRITE_FONT_WEIGHT_BOLD, 11.0f, &format_widget_)) ||
+        FAILED(hr = create_format(UIStyle::FONT_MONO, static_cast<DWRITE_FONT_WEIGHT>(TaskbarWidgetLayout::default_font_weight), 11.0f, &format_widget_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 18.0f, &format_title_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 14.0f, &format_titlebar_title_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 11.0f, &format_titlebar_button_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 11.0f, &format_sidebar_)) ||
-        FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, UIStyle::TEXT_SMALL, &format_tab_)) ||
+        FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 12.0f, &format_tab_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 36.0f, &format_large_speed_)) ||
         FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 14.0f, &format_unit_speed_)) ||
-        FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 24.0f, &format_speed_arrow_))) {
+        FAILED(hr = create_format(UIStyle::FONT_MAIN, DWRITE_FONT_WEIGHT_BOLD, 13.0f, &format_speed_label_))) {
         return hr;
     }
 
@@ -1459,7 +1469,11 @@ HRESULT AppRenderer::CreateDeviceIndependentResources() {
 
     if (FAILED(hr = SettingsText::ConfigureThemeChoice(format_settings_version_)) ||
         FAILED(hr = format_settings_version_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER))) return hr;
+#if defined(WATCHMAN_TASKBAR_PREVIEW) && !defined(WATCHMAN_INSTALLED_TEST)
+    const std::wstring version_label = L"TEST " + WatchmanVersion::Label();
+#else
     const auto& version_label = WatchmanVersion::Label();
+#endif
     if (FAILED(hr = dwrite_factory_->CreateTextLayout(version_label.c_str(),
         static_cast<UINT32>(version_label.size()), format_settings_version_, 4096, 128,
         &settings_version_layout_))) return hr;
@@ -1467,7 +1481,7 @@ HRESULT AppRenderer::CreateDeviceIndependentResources() {
     if (FAILED(hr = settings_version_layout_->GetMetrics(&version_metrics))) return hr;
     settings_version_text_width_ = version_metrics.widthIncludingTrailingWhitespace;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> settings_title_measure;
-    if (FAILED(hr = dwrite_factory_->CreateTextLayout(L"SETTINGS", 8, format_dashboard_value_,
+    if (FAILED(hr = dwrite_factory_->CreateTextLayout(L"Settings", 8, format_dashboard_value_,
         4096, 128, settings_title_measure.GetAddressOf()))) return hr;
     DWRITE_TEXT_METRICS title_metrics{};
     if (FAILED(hr = settings_title_measure->GetMetrics(&title_metrics))) return hr;
@@ -1489,14 +1503,23 @@ HRESULT AppRenderer::CreateDeviceIndependentResources() {
     format_sidebar_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     format_tab_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     format_tab_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    // Measure once, including fallback fonts, so icon and label center as one.
+    for (size_t i = 0; i < std::size(MainContentLayout::tab_names); ++i) {
+        const auto* name = MainContentLayout::tab_names[i];
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> text;
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(dwrite_factory_->CreateTextLayout(name, static_cast<UINT32>(wcslen(name)),
+                format_tab_, 160, 36, &text)) && SUCCEEDED(text->GetMetrics(&metrics))) {
+            tab_label_widths_[i] = metrics.width;
+        }
+    }
     format_titlebar_title_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     format_titlebar_title_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     format_titlebar_button_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     format_titlebar_button_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     format_titlebar_button_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    format_speed_arrow_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    format_speed_arrow_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    format_speed_arrow_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    format_speed_label_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    format_speed_label_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     format_data_period_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     format_data_period_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     format_data_period_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -1624,70 +1647,25 @@ void AppRenderer::LoadTitlebarLogoBitmap() {
         return;
     }
 
-    HINSTANCE instance = GetModuleHandleW(nullptr);
-    HRSRC resource = FindResourceW(
-        instance,
-        MAKEINTRESOURCEW(IDR_WATCHMAN_LOGO),
-        MAKEINTRESOURCEW(10)
-    );
-    if (!resource) {
-        return;
+    // Decode the same native-size artwork as Explorer. Sampling a larger
+    // PNG with a bilinear filter loses the fine pulse and its green dot.
+    const auto icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
+        MAKEINTRESOURCEW(IDI_WATCHMAN_APP), IMAGE_ICON, 28, 28, LR_DEFAULTCOLOR));
+    if (!icon) return;
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    Microsoft::WRL::ComPtr<IWICBitmap> source;
+    Microsoft::WRL::ComPtr<IWICBitmapSource> pixels;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->CreateBitmapFromHICON(icon, &source)) &&
+        SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, source.Get(), &pixels))) {
+        render_target_->CreateBitmapFromWicBitmap(pixels.Get(), nullptr, &titlebar_logo_bitmap_);
     }
-    HGLOBAL loaded_resource = LoadResource(instance, resource);
-    const DWORD resource_size = SizeofResource(instance, resource);
-    void* resource_data = loaded_resource ? LockResource(loaded_resource) : nullptr;
-    if (!resource_data || resource_size == 0) {
-        return;
-    }
-
-    IWICImagingFactory* wic_factory = nullptr;
-    IWICStream* stream = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    IWICFormatConverter* converter = nullptr;
-
-    HRESULT hr = CoCreateInstance(
-        CLSID_WICImagingFactory,
-        nullptr,
-        CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&wic_factory)
-    );
-    if (SUCCEEDED(hr)) hr = wic_factory->CreateStream(&stream);
-    if (SUCCEEDED(hr)) {
-        hr = stream->InitializeFromMemory(static_cast<BYTE*>(resource_data), resource_size);
-    }
-    if (SUCCEEDED(hr)) {
-        hr = wic_factory->CreateDecoderFromStream(
-            stream,
-            nullptr,
-            WICDecodeMetadataCacheOnLoad,
-            &decoder
-        );
-    }
-    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
-    if (SUCCEEDED(hr)) hr = wic_factory->CreateFormatConverter(&converter);
-    if (SUCCEEDED(hr)) {
-        hr = converter->Initialize(
-            frame,
-            GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            nullptr,
-            0.0,
-            WICBitmapPaletteTypeCustom
-        );
-    }
-    if (SUCCEEDED(hr)) {
-        render_target_->CreateBitmapFromWicBitmap(converter, nullptr, &titlebar_logo_bitmap_);
-    }
-
-    if (converter) converter->Release();
-    if (frame) frame->Release();
-    if (decoder) decoder->Release();
-    if (stream) stream->Release();
-    if (wic_factory) wic_factory->Release();
+    DestroyIcon(icon);
 }
 
 void AppRenderer::ReleaseMainWindowResources() {
+    speed_labels_ = {};
     if (titlebar_logo_bitmap_) { titlebar_logo_bitmap_->Release(); titlebar_logo_bitmap_ = nullptr; }
     if (app_gradient_brush_) { app_gradient_brush_->Release(); app_gradient_brush_ = nullptr; }
     if (app_gradient_stops_) { app_gradient_stops_->Release(); app_gradient_stops_ = nullptr; }
@@ -1738,6 +1716,8 @@ void AppRenderer::ReleaseDeviceResources() {
 }
 
 void AppRenderer::UpdatePaletteBrushes() {
+    // Unit runs reference the secondary text brush of this render target.
+    speed_labels_ = {};
     if (!render_target_) return;
 
     if (brush_background_) brush_background_->Release();
@@ -1832,9 +1812,10 @@ void AppRenderer::UpdatePaletteBrushes() {
     render_target_->CreateSolidColorBrush(history_colors.Grid, &brush_chart_grid_);
     render_target_->CreateSolidColorBrush(history_colors.Tick, &brush_chart_tick_);
 
-    // Only Light uses the original CSS pastel layers. Sampling the blurred
-    // disks once avoids scaling the blur with the window or doing CPU work per frame.
-    if (light_theme) {
+    // Share the original gradient positions and stop tables. On black use
+    // lower-opacity peach and mint light, leaving the center nearly black.
+    {
+        const D2D1_COLOR_F night[] = { D2D1::ColorF(0xF4A690), D2D1::ColorF(0x50CFA8), D2D1::ColorF(0x000000) };
         const auto& reference = LightThemeReference::GetPalette();
         const auto color = [](const LightThemeReference::Color& value) {
             return D2D1::ColorF(value.red / 255.0f, value.green / 255.0f,
@@ -1845,11 +1826,12 @@ void AppRenderer::UpdatePaletteBrushes() {
         ID2D1RadialGradientBrush** brushes[] = {
             &app_pink_glow_brush_, &app_yellow_glow_brush_, &app_peach_glow_brush_ };
         for (size_t i = 0; i < reference.layers.size(); ++i) {
+            if (!light_theme && i == 2) break;
             const auto& layer = reference.layers[i];
             std::array<D2D1_GRADIENT_STOP, LightThemeReference::stop_count> stops{};
             for (size_t j = 0; j < stops.size(); ++j) {
-                stops[j] = { static_cast<float>(layer.stops[j].position), color(layer.source_color) };
-                stops[j].color.a = static_cast<float>(layer.stops[j].alpha);
+                stops[j] = { static_cast<float>(layer.stops[j].position), light_theme ? color(layer.source_color) : night[i] };
+                stops[j].color.a = static_cast<float>(layer.stops[j].alpha) * (light_theme ? 1.f : .32f);
             }
             if (SUCCEEDED(render_target_->CreateGradientStopCollection(stops.data(),
                     static_cast<UINT32>(stops.size()), D2D1_GAMMA_2_2,
@@ -1858,6 +1840,7 @@ void AppRenderer::UpdatePaletteBrushes() {
                     D2D1::Point2F(), D2D1::Point2F(), 1.0f, 1.0f), *collections[i], brushes[i]);
             }
         }
+        if (!light_theme) return;
         const auto create_warm_card = [&](const LightThemeReference::CardGradient& card,
                                            ID2D1LinearGradientBrush** brush) {
             const D2D1_GRADIENT_STOP stops[] = { {0.0f, color(card.start)}, {1.0f, color(card.end)} };
@@ -1874,21 +1857,25 @@ void AppRenderer::UpdatePaletteBrushes() {
     }
 }
 
-void AppRenderer::DrawAppBackground(D2D1_SIZE_F rt_size) {
+void AppRenderer::DrawAppBackground(D2D1_SIZE_F rt_size, float radius) {
     const D2D1_RECT_F full_rect = D2D1::RectF(0.0f, 0.0f, rt_size.width, rt_size.height);
-    render_target_->FillRectangle(full_rect, brush_background_);
+    const auto fill = [&](ID2D1Brush* brush) {
+        if (radius > 0) render_target_->FillRoundedRectangle(D2D1::RoundedRect(full_rect, radius, radius), brush);
+        else render_target_->FillRectangle(full_rect, brush);
+    };
+    fill(brush_background_);
 
-    if (effective_theme_ == ThemeMode::Light &&
-        app_pink_glow_brush_ && app_yellow_glow_brush_ && app_peach_glow_brush_) {
+    if (app_pink_glow_brush_ && app_yellow_glow_brush_) {
         const auto& layers = LightThemeReference::GetPalette().layers;
         ID2D1RadialGradientBrush* brushes[] = {
             app_pink_glow_brush_, app_yellow_glow_brush_, app_peach_glow_brush_ };
         for (size_t i = 0; i < layers.size(); ++i) {
+            if (!brushes[i]) continue;
             const auto center = layers[i].CenterForCanvas(rt_size.width, rt_size.height);
             brushes[i]->SetCenter(D2D1::Point2F(static_cast<float>(center.x), static_cast<float>(center.y)));
             brushes[i]->SetRadiusX(static_cast<float>(layers[i].support_radius));
             brushes[i]->SetRadiusY(static_cast<float>(layers[i].support_radius));
-            render_target_->FillRectangle(full_rect, brushes[i]);
+            fill(brushes[i]);
         }
         return;
     }
@@ -1896,7 +1883,7 @@ void AppRenderer::DrawAppBackground(D2D1_SIZE_F rt_size) {
     if (effective_theme_ == ThemeMode::Light && app_gradient_brush_) {
         app_gradient_brush_->SetStartPoint(D2D1::Point2F(0.0f, 0.0f));
         app_gradient_brush_->SetEndPoint(D2D1::Point2F(rt_size.width, rt_size.height));
-        render_target_->FillRectangle(full_rect, app_gradient_brush_);
+        fill(app_gradient_brush_);
         return;
     }
 }
@@ -1985,7 +1972,7 @@ void AppRenderer::OfferUpdatePrompt(bool interactive, bool force) {
     if (force) update_prompt_requested_ = true;
     if (!interactive || update_prompt_open_ || !update_notice_.Available() ||
         welcome_tour_.IsOpen() || settings_open_ || speed_consent_open_ || speed_details_open_ ||
-        (data_limit_edit_ && IsWindowVisible(data_limit_edit_))) return;
+        limit_editor_.active) return;
     if (!update_prompt_requested_ && !update_notice_.MayPrompt()) return;
     update_prompt_open_ = true;
     update_prompt_requested_ = false;
@@ -1995,16 +1982,22 @@ void AppRenderer::OfferUpdatePrompt(bool interactive, bool force) {
 
 void AppRenderer::OpenUpdateDownload(HWND hwnd) {
     if (!update_notice_.Available()) return;
-    // The GitHub Releases API result is notification metadata only. Hand all
-    // installation work to the existing pinned-trust native updater, which
-    // verifies the signed feed and installer before showing its own consent.
-#ifndef WATCHMAN_RENDER_TESTING
-    update_action_status_ = L"Starting the signed official updater...";
+#ifdef WATCHMAN_INSTALLED_TEST
+    // Only the installed package ships the pinned release verifier.
     update_download_error_.clear();
     CheckForUpdate(hwnd);
 #else
-    (void)hwnd;
-    update_action_status_ = L"The signed updater is disabled in this isolated rendering test.";
+    const auto url = update_notice_.Available()->Url();
+    if (url.empty()) return;
+    const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    if (result > 32) {
+        update_action_status_ = L"Release page opened. Download and install manually.";
+        DismissUpdatePrompt(); // Not an installation-success claim; footer stays.
+    } else {
+        update_download_error_ = L"Couldn't open your browser. Visit github.com/rayhan138/Watchman/releases to download the update.";
+        update_action_status_ = L"Couldn't open the release page in your browser.";
+        OfferUpdatePrompt(true, true);
+    }
 #endif
 }
 
@@ -2076,7 +2069,8 @@ void AppRenderer::OfferWelcomeTour(bool interactive) {
     if (update_prompt_open_ || settings_open_ || speed_consent_open_ || speed_details_open_) return;
     if (welcome_tour_.Offer(interactive)) {
         welcome_scroll_ = welcome_scroll_max_ = 0;
-        welcome_keyboard_focus_ = true;
+        welcome_keyboard_focus_ = false;
+        welcome_started_ms_ = 0;
         ResetDataChartTooltip();
     }
 }
@@ -2084,17 +2078,20 @@ void AppRenderer::OfferWelcomeTour(bool interactive) {
 void AppRenderer::OpenWelcomeTour() {
     if (update_prompt_open_ || speed_consent_open_ || speed_details_open_) return;
     // Replay does not apply or discard an unsaved Settings draft.
+    wheel_scroll_.Stop();
     CommitVisibleSettingsEditors();
-    if (data_limit_edit_) ShowWindow(data_limit_edit_, SW_HIDE);
+    limit_editor_ = {};
     welcome_tour_.Open();
     welcome_scroll_ = welcome_scroll_max_ = 0;
-    welcome_keyboard_focus_ = true;
+    welcome_keyboard_focus_ = false;
+    welcome_started_ms_ = 0;
     ResetDataChartTooltip();
 }
 
 void AppRenderer::ActivateWelcomeControl(WatchmanWelcome::Control control) {
     const int previous_page = welcome_tour_.PageIndex();
     if (welcome_tour_.Activate(control)) {
+#ifndef WATCHMAN_RENDER_TESTING
         Watchman::ScopedHKey key;
         const LONG opened = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Watchman", 0, nullptr,
             REG_OPTION_NON_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, key.Put(), nullptr);
@@ -2104,8 +2101,12 @@ void AppRenderer::ActivateWelcomeControl(WatchmanWelcome::Control control) {
             // marker still prevents another automatic offer this session.
             OutputDebugStringW(L"Watchman: could not remember completion of the welcome tour.\n");
         }
+#endif
     }
-    if (previous_page != welcome_tour_.PageIndex() || !welcome_tour_.IsOpen()) welcome_scroll_ = welcome_scroll_max_ = 0;
+    if (previous_page != welcome_tour_.PageIndex() || !welcome_tour_.IsOpen()) {
+        welcome_started_ms_ = 0;
+        welcome_scroll_ = welcome_scroll_max_ = 0;
+    }
 }
 
 bool AppRenderer::HandleWelcomeTourKeyDown(WPARAM key, bool shift) {
@@ -2127,7 +2128,7 @@ bool AppRenderer::HandleWelcomeTourKeyDown(WPARAM key, bool shift) {
     return true; // Never pass tour keys through to the page behind it.
 }
 
-void AppRenderer::OnMouseWheel(short delta) {
+void AppRenderer::OnMouseWheel(short delta, bool foreground) {
     if (MainGraphicsUnavailable()) return;
     if (update_prompt_open_) return;
     if (welcome_tour_.IsOpen()) {
@@ -2145,65 +2146,66 @@ void AppRenderer::OnMouseWheel(short delta) {
         return;
     }
 
+    const uint64_t now = MainGraphicsTime();
+    // Fractional wheel input is already continuous. Large jumps also apply
+    // immediately, avoiding a long sweep across several screens at once.
+    const bool animate = foreground && animate_navigation_ && delta % WHEEL_DELTA == 0 &&
+        std::abs(static_cast<int>(delta)) <= 3 * WHEEL_DELTA;
     if (settings_open_) {
-        float* scroll_offset = nullptr;
-        float scroll_max = 0.0f;
-        if (settings_section_ == 0) {
-            scroll_offset = &settings_general_scroll_offset_;
-            scroll_max = settings_general_scroll_max_;
-        } else if (settings_section_ == 1) {
-            scroll_offset = &settings_widgets_scroll_offset_;
-            scroll_max = settings_widgets_scroll_max_;
-        } else if (settings_section_ == 2) {
-            scroll_offset = &settings_warnings_scroll_offset_;
-            scroll_max = settings_warnings_scroll_max_;
-        } else if (settings_section_ == 3) {
-            scroll_offset = &settings_appearance_scroll_offset_;
-            scroll_max = settings_appearance_scroll_max_;
-        }
-        if (settings_section_ == 3) {
-            const SettingsModalLayout modal = GetSettingsModalLayout(render_size_);
-            const auto layout = GetFloatingMonitorSettingsLayout(
-                modal.x + modal.navigation_width + 20.0f, modal.x + modal.width - 18.0f,
-                modal.y, modal.height, settings_appearance_scroll_offset_
-            );
-            settings_appearance_scroll_offset_ = layout.scroll_offset;
-            settings_appearance_scroll_max_ = scroll_max = layout.scroll_max;
-        }
-        if (scroll_offset && scroll_max > 0.0f) {
-            constexpr float kSettingsPixelsPerDetent = 52.0f;
-            *scroll_offset = std::clamp(
-                *scroll_offset -
-                    static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * kSettingsPixelsPerDetent,
-                0.0f,
-                scroll_max
-            );
+        if (settings_scroll_grab_ < 0) {
+            settings_scroll_offset_ = wheel_scroll_.ScrollBy(settings_scroll_offset_,
+                -static_cast<float>(delta) / WHEEL_DELTA * 52, settings_scroll_max_, now, animate);
         }
         return;
     }
 
     reveal_speed_test_ = false; // Explicit navigation always wins over following results.
-    const float max_scroll = ContentScrollMax(active_tab_);
-    if (max_scroll <= 0.0f) {
+    float& offset = content_scroll_offsets_[static_cast<int>(active_tab_)];
+    offset = wheel_scroll_.ScrollBy(offset, -static_cast<float>(delta) / WHEEL_DELTA * 64,
+        ContentScrollMax(active_tab_), now, animate);
+
+}
+
+void AppRenderer::CommitDataLimit() {
+    auto& edit = limit_editor_;
+    if (!edit.active) return;
+    if (edit.text == LimitInGiB(data_limit_bytes_)) { edit = {}; return; }
+    wchar_t* end = nullptr;
+    const double value = std::wcstod(edit.text.c_str(), &end);
+    const double bytes = value * (1024. * 1024. * 1024.);
+    if (end == edit.text.c_str() || !end || *end || !std::isfinite(bytes) ||
+        bytes < 0 || bytes >= std::ldexp(1., 64) || (value > 0 && bytes < 1)) {
+        edit.error = L"Enter GiB or 0 to remove";
         return;
     }
-
-    const int index = static_cast<int>(active_tab_);
-    constexpr float kPixelsPerDetent = 64.0f;
-    const float previous_scroll = content_scroll_offsets_[index];
-    content_scroll_offsets_[index] = std::clamp(
-        content_scroll_offsets_[index] -
-            static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * kPixelsPerDetent,
-        0.0f,
-        max_scroll
-    );
-    if (active_tab_ == ActiveTab::Apps && mouse_y_ > -10000) {
-        mouse_y_ += static_cast<int>(std::lround(content_scroll_offsets_[index] - previous_scroll));
+    const auto previous = data_limit_bytes_;
+    data_limit_bytes_ = static_cast<uint64_t>(bytes);
+    if (!SaveSettings()) {
+        data_limit_bytes_ = previous;
+        edit.error = L"Save failed. Try again.";
+        return;
     }
+    edit = {};
+}
 
-    if (data_limit_edit_ && IsWindowVisible(data_limit_edit_)) {
-        ShowWindow(data_limit_edit_, SW_HIDE);
+bool AppRenderer::EditDataLimit(wchar_t ch) {
+    auto& edit = limit_editor_;
+    const bool decimal = ch == L'.' || ch == L',';
+    const bool erase = ch == L'\b' || ch == 127;
+    if (!decimal && !erase && !(ch >= L'0' && ch <= L'9')) return true;
+    edit.error = nullptr;
+    if (edit.selected) {
+        edit.text.clear();
+        edit.caret = 0;
+        edit.selected = false;
     }
+    if (erase) {
+        if (ch == L'\b' && edit.caret) edit.text.erase(--edit.caret, 1);
+        if (ch == 127 && edit.caret < edit.text.size()) edit.text.erase(edit.caret, 1);
+    } else if (edit.text.size() < 16 && (!decimal || edit.text.find(L'.') == std::wstring::npos)) {
+        edit.text.insert(edit.caret++, 1, decimal ? L'.' : ch);
+    }
+    return true;
 }
 
 bool AppRenderer::HandleSettingsNumericKeyDown(WPARAM key) {
@@ -2221,8 +2223,65 @@ bool AppRenderer::HandleSettingsNumericKeyDown(WPARAM key) {
         // Enter never starts a data-intensive test without a deliberate consent click.
         return true;
     }
-    if (!settings_open_ || settings_numeric_field_ == SettingsNumericField::None) {
+    if (!settings_open_) {
+        if (active_tab_ == ActiveTab::Data && limit_editor_.active && !data_picker_open_) {
+            auto& e = limit_editor_;
+            if (key == VK_ESCAPE) { e = {}; return true; }
+            if (key == VK_RETURN || key == VK_TAB) { CommitDataLimit(); return true; }
+            if (key == VK_DELETE) return EditDataLimit(127);
+            if (key == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) { e.selected = true; return true; }
+            if (key == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                if (!OpenClipboard(nullptr)) return true;
+                if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+                    if (auto str = static_cast<const wchar_t*>(GlobalLock(data))) {
+                        const size_t n = wcsnlen_s(str, (std::min)(size_t{17}, GlobalSize(data)/sizeof(wchar_t)));
+                        std::wstring value(str,n);
+                        GlobalUnlock(data);
+                        std::replace(value.begin(),value.end(), L',', L'.');
+                        auto next = e.selected ? std::wstring{} : e.text;
+                        next.insert(e.selected ? 0 : e.caret, value);
+                        if (n && next.size() <= 16 && next.find_first_not_of(L"0123456789.") == std::wstring::npos &&
+                            std::count(next.begin(),next.end(),L'.') <= 1) {
+                            e.caret = (e.selected ? 0 : e.caret) + n;
+                            e.text = next;
+                            e.selected = false;
+                            e.error = nullptr;
+                        } else e.error = L"Paste a number in GiB";
+                    }
+                }
+                CloseClipboard();
+                return true;
+            }
+            if (key == VK_HOME || key == VK_LEFT) {
+                e.caret = key == VK_HOME || e.selected || !e.caret ? 0 : e.caret - 1;
+            } else if (key == VK_END || key == VK_RIGHT) {
+                e.caret = key == VK_END || e.selected ? e.text.size() : (std::min)(e.text.size(),e.caret+1);
+            } else return false;
+            e.selected = false;
+            return true;
+        }
+        if (key == VK_ESCAPE && active_tab_ == ActiveTab::Data && data_picker_open_) {
+            SetDataPickerOpen(false);
+            return true;
+        }
         return false;
+    }
+    if (settings_numeric_field_ == SettingsNumericField::None) {
+        const auto m = SettingsLayout::Get(render_size_);
+        const float page = m.Bottom() - m.Top() - 32;
+        switch (key) {
+        case VK_ESCAPE: DismissSettings(); return true;
+        case VK_UP: settings_scroll_offset_ -= 52; break;
+        case VK_DOWN: settings_scroll_offset_ += 52; break;
+        case VK_PRIOR: settings_scroll_offset_ -= page; break;
+        case VK_NEXT: settings_scroll_offset_ += page; break;
+        case VK_HOME: settings_scroll_offset_ = 0; break;
+        case VK_END: settings_scroll_offset_ = settings_scroll_max_; break;
+        default: return false;
+        }
+        wheel_scroll_.Stop();
+        settings_scroll_offset_ = std::clamp(settings_scroll_offset_, 0.f, settings_scroll_max_);
+        return true;
     }
 
     switch (key) {
@@ -2247,6 +2306,8 @@ bool AppRenderer::HandleSettingsNumericKeyDown(WPARAM key) {
 }
 
 bool AppRenderer::HandleSettingsNumericCharacter(wchar_t character) {
+    if (!settings_open_ && active_tab_ == ActiveTab::Data && limit_editor_.active && !data_picker_open_)
+        return EditDataLimit(character);
     if (!settings_open_ || settings_numeric_field_ == SettingsNumericField::None) {
         return false;
     }
@@ -2268,7 +2329,7 @@ bool AppRenderer::HandleSettingsNumericCharacter(wchar_t character) {
         return true;
     }
 
-    if (is_decimal && settings_numeric_text_.find(L'.') != std::wstring::npos) {
+    if (is_decimal && !settings_numeric_select_all_ && settings_numeric_text_.find(L'.') != std::wstring::npos) {
         return true;
     }
     if (settings_numeric_select_all_) {
@@ -2317,26 +2378,65 @@ void AppRenderer::DrawContentScrollbar(D2D1_SIZE_F rt_size) {
     }
 }
 
-void AppRenderer::RestartContentAnimation() {
-    content_animation_started_ms_ = GetTickCount64();
-    anim_content_opacity_ = 0.0f;
-    anim_content_translate_y_ = 10.0f;
+namespace {
+constexpr uint64_t kSettingsToggleSlideMs = 145;
+constexpr uint64_t kSettingsSavedFadeMs = 180;
+
+float FeedbackProgress(uint64_t started, uint64_t now, uint64_t duration) {
+    if (!started || now < started || now - started >= duration) return 1.0f;
+    return static_cast<float>(now - started) / static_cast<float>(duration);
+}
+} // namespace
+
+float AppRenderer::SettingsTogglePosition(const bool& value, uint64_t now) const {
+    const float target = value ? 1.0f : 0.0f;
+    if (settings_sliding_toggle_ != &value) return target;
+    const float progress = EaseOutCubic(FeedbackProgress(settings_toggle_at_ms_, now, kSettingsToggleSlideMs));
+    return settings_toggle_from_ + (target - settings_toggle_from_) * progress;
 }
 
-void AppRenderer::UpdateContentAnimation() {
-    if (content_animation_started_ms_ == 0) {
-        return;
+void AppRenderer::RefreshAnimationPreference() {
+    BOOL enabled = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0);
+    animate_navigation_ = enabled != FALSE;
+    if (!animate_navigation_) {
+        page_transition_started_ms_ = 0;
+        page_translation_y_ = 0;
+        wheel_scroll_.Stop();
+        settings_sliding_toggle_ = nullptr;
+        settings_saved_at_ms_ = 0;
+        data_picker_animating_ = false;
+        data_picker_visibility_ = data_picker_open_ ? 1.f : 0.f;
     }
+}
 
-    const float elapsed_ms = static_cast<float>(GetTickCount64() - content_animation_started_ms_);
-    const float progress = std::clamp(elapsed_ms / 180.0f, 0.0f, 1.0f);
-    const float eased = EaseOutCubic(progress);
-    anim_content_opacity_ = eased;
-    anim_content_translate_y_ = (1.0f - eased) * 10.0f;
-    if (progress >= 1.0f) {
-        anim_content_opacity_ = 1.0f;
-        anim_content_translate_y_ = 0.0f;
-        content_animation_started_ms_ = 0;
+void AppRenderer::StartPageTransition() {
+    wheel_scroll_.Stop();
+    page_transition_started_ms_ = animate_navigation_ ? MainGraphicsTime() : 0;
+    page_translation_y_ = 0;
+}
+
+void AppRenderer::UpdatePageTransition(uint64_t now) {
+    if (page_transition_started_ms_ != 0) {
+        constexpr float duration_ms = 150.0f;
+        const auto elapsed = now >= page_transition_started_ms_ ? now - page_transition_started_ms_ : 150;
+        const float progress = (std::min)(static_cast<float>(elapsed) / duration_ms, 1.0f);
+        // Move on whole pixels so the text stays crisp during the slide.
+        const float remaining = 1.0f - progress;
+        page_translation_y_ = static_cast<int>(std::lround(8.0f * remaining * remaining));
+        if (page_translation_y_ == 0) page_transition_started_ms_ = 0;
+    }
+}
+
+float AppRenderer::ContentDrawOffset() const {
+    return std::round(CurrentContentScroll()) - page_translation_y_;
+}
+
+void AppRenderer::UpdateContentPointer() {
+    if (mouse_client_y_ >= ContentViewportTop() && mouse_client_y_ < ContentViewportBottom()) {
+        mouse_y_ = mouse_client_y_ + static_cast<int>(ContentDrawOffset());
+    } else {
+        mouse_y_ = -10000;
     }
 }
 
@@ -2351,9 +2451,11 @@ void AppRenderer::SetDataPickerOpen(bool open) {
     }
 
     data_picker_open_ = open;
+    if (open) ResetDataChartTooltip();
     data_picker_animation_from_ = data_picker_visibility_;
-    data_picker_animation_started_ms_ = GetTickCount64();
-    data_picker_animating_ = true;
+    data_picker_animation_started_ms_ = MainGraphicsTime();
+    data_picker_animating_ = animate_navigation_;
+    if (!animate_navigation_) data_picker_visibility_ = open ? 1.f : 0.f;
 }
 
 void AppRenderer::UpdateDataPickerAnimation() {
@@ -2361,7 +2463,9 @@ void AppRenderer::UpdateDataPickerAnimation() {
         return;
     }
 
-    const float elapsed_ms = static_cast<float>(GetTickCount64() - data_picker_animation_started_ms_);
+    const uint64_t now = MainGraphicsTime();
+    const float elapsed_ms = static_cast<float>(now >= data_picker_animation_started_ms_
+        ? now - data_picker_animation_started_ms_ : 0);
     const float progress = std::clamp(elapsed_ms / 180.0f, 0.0f, 1.0f);
     const float target = data_picker_open_ ? 1.0f : 0.0f;
     data_picker_visibility_ = data_picker_animation_from_ +
@@ -2374,7 +2478,7 @@ void AppRenderer::UpdateDataPickerAnimation() {
 
 void AppRenderer::UpdateDataChartHover() {
     hovered_data_chart_hitbox_ = -1;
-    if (active_tab_ != ActiveTab::Data || mouse_x_ < 0 || mouse_y_ < 0) {
+    if (active_tab_ != ActiveTab::Data || data_picker_open_ || mouse_x_ < 0 || mouse_y_ < 0) {
         return;
     }
 
@@ -2435,11 +2539,10 @@ void AppRenderer::SetToolsExportPeriodIndex(int index) {
 
 void AppRenderer::OnMouseMove(int x, int y) {
     mouse_x_ = x;
-    mouse_y_ = y;
+    mouse_client_y_ = mouse_y_ = y;
     if (update_prompt_open_ || welcome_tour_.IsOpen()) {
         hovered_titlebar_btn_ = -1;
         hovered_tab_item_ = -1;
-        hover_settings_close_ = false;
         return;
     }
 
@@ -2457,22 +2560,17 @@ void AppRenderer::OnMouseMove(int x, int y) {
         hovered_tab_item_ = GetTabbarItemAt(width, x);
     }
 
-    // 3. Settings modal close hover
-    hover_settings_close_ = false;
     if (settings_open_) {
-        const SettingsModalLayout modal = GetSettingsModalLayout(render_size_);
-        if (x >= modal.x + modal.width - 40.0f && x <= modal.x + modal.width - 15.0f &&
-            y >= modal.y + 15.0f && y <= modal.y + 40.0f) {
-            hover_settings_close_ = true;
+        const auto m = SettingsLayout::Get(render_size_);
+        if (settings_scroll_grab_ >= 0 && settings_scroll_max_ > 0) {
+            const auto thumb = SettingsLayout::ScrollThumb(m, 0, settings_scroll_max_);
+            const float range = std::max(1.f, m.Bottom() - thumb.bottom);
+            settings_scroll_offset_ = std::clamp((y - m.Top() - settings_scroll_grab_) / range, 0.f, 1.f) * settings_scroll_max_;
         }
     }
 
     if (!settings_open_ && !speed_consent_open_ && !speed_details_open_) {
-        if (y >= ContentViewportTop() && y < ContentViewportBottom()) {
-            mouse_y_ = static_cast<int>(static_cast<float>(y) + CurrentContentScroll());
-        } else {
-            mouse_y_ = -10000;
-        }
+        UpdateContentPointer();
     }
 
     UpdateDataChartHover();
@@ -2484,22 +2582,33 @@ bool AppRenderer::IsRepeatablePrimaryControl(int x, int y) const {
         return MainContentLayout::IsRepeatableTitlebarButton(GetTitlebarButtonAt(
             std::max(render_size_.width, UIStyle::MIN_WINDOW_WIDTH), x, y));
     }
-    if (settings_section_ != 3) return false;
-    const auto modal = GetSettingsModalLayout(render_size_);
-    const auto page = GetFloatingMonitorSettingsLayout(modal.x + modal.navigation_width + 20.0f,
-        modal.x + modal.width - 18.0f, modal.y, modal.height, settings_appearance_scroll_offset_);
-    return y >= page.view_top && y <= page.view_bottom &&
-        (IsPointInside(page.font_minus, x, y) || IsPointInside(page.font_plus, x, y) ||
-         IsPointInside(page.opacity_minus, x, y) || IsPointInside(page.opacity_plus, x, y));
+    if (settings_section_ != SettingsLayout::floating) return false;
+    const auto m = SettingsLayout::Get(render_size_);
+    const auto page = GetFloatingMonitorSettingsLayout(m.Left(), m.Right(), m.y, m.height, settings_scroll_offset_);
+    if (y < page.view_top || y >= page.view_bottom) return false;
+    y -= page_translation_y_;
+    return (IsPointInside(page.font_minus, x, y) || IsPointInside(page.font_plus, x, y) ||
+         (!preferences_draft_.floating_monitor_transparent_background &&
+             (IsPointInside(page.opacity_minus, x, y) || IsPointInside(page.opacity_plus, x, y))));
 }
 
 bool AppRenderer::IsTitlebarDragRegion(int x, int y) const {
+    if (popup_.Open()) return false;
     if (FAILED(main_initialization_error_))
         return y >= 0 && y < 48 && GetTitlebarButtonAt(render_size_.width, x, y) < 4;
+    if (settings_open_ && !update_prompt_open_ && !welcome_tour_.IsOpen()) {
+        const auto m = SettingsLayout::Get(render_size_);
+        return x >= m.x && x < m.QuickTour().left && y >= m.y && y < m.y + SettingsHeaderLayout::height &&
+            !IsPointInside(m.Back(), x, y);
+    }
     if (update_prompt_open_ || welcome_tour_.IsOpen() || settings_open_ || speed_consent_open_ || speed_details_open_ ||
         y < 0 || y > static_cast<int>(UIStyle::TITLEBAR_HEIGHT)) {
         return false;
     }
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    const auto license_badge = WatchmanLicense::Badge(render_size_.width);
+    if (license_badge.right > 0 && IsPointInside(license_badge,x,y)) return false;
+#endif
     return GetTitlebarButtonAt(
         std::max(render_size_.width, UIStyle::MIN_WINDOW_WIDTH),
         x,
@@ -2507,7 +2616,232 @@ bool AppRenderer::IsTitlebarDragRegion(int x, int y) const {
     ) == -1;
 }
 
+void AppRenderer::OnSettingsClick(HWND hwnd, int x, int y, WatchmanEngine& engine) {
+    using namespace SettingsLayout;
+    const auto m = Get(render_size_);
+    auto& d = preferences_draft_;
+    const auto hit = [&](const Rect& r) { return IsPointInside(r, x, y); };
+    if (!hit(RectF(m.x, m.y, m.x + m.width, m.y + m.height)) || hit(m.Back())) {
+        DismissSettings();
+        return;
+    }
+    if (hit(m.QuickTour())) {
+        OpenWelcomeTour();
+        SetFocus(hwnd);
+        return;
+    }
+    const bool pending = preferences_dirty_ || settings_numeric_field_ != SettingsNumericField::None;
+#ifdef WATCHMAN_LICENSE_PREVIEW
+    if (settings_section_ == license && !pending && settings_save_status_ != SettingsSaveStatus::Failed) {
+        if (hit(WatchmanLicense::ScenarioButton(m))) {
+            ApplyLicenseAction(license_.page == WatchmanLicense::Page::Scenarios ?
+                WatchmanLicense::Action::Home : WatchmanLicense::Action::Scenarios);
+            return;
+        }
+    } else
+#elif defined(WATCHMAN_LICENSE_ACTIVATION)
+    if (settings_section_ == license && !pending && settings_save_status_ != SettingsSaveStatus::Failed &&
+        y >= m.Bottom()) return;
+#endif
+    if (hit(m.Defaults())) { UseRecommendedPreferences(); return; }
+    if (hit(m.Undo()) && pending) { RestorePreferencesDraft(); return; }
+    if (hit(m.Save()) && (pending || settings_save_status_ == SettingsSaveStatus::Failed)) {
+        CommitPreferencesDraft();
+        return;
+    }
+    CommitVisibleSettingsEditors();
+    for (int section : navigation) {
+        if (!hit(m.Navigation(section))) continue;
+        if (section == general) settings_network_adapters_ = engine.GetNetworkAdapters();
+        if (settings_section_ != section) StartPageTransition();
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+        license_.Leave();
+        license_focus_ = -1;
+#endif
+        settings_section_ = section;
+        settings_scroll_offset_ = settings_scroll_max_ = 0;
+        return;
+    }
+    if (y < m.Top() || y >= m.Bottom()) return;
+    if (x > m.Right() && settings_scroll_max_ > 0) {
+        const auto thumb = ScrollThumb(m, settings_scroll_offset_, settings_scroll_max_);
+        if (y >= thumb.top && y < thumb.bottom) {
+            settings_scroll_grab_ = y - thumb.top;
+            SetCapture(hwnd);
+        } else {
+            const float page = m.Bottom() - m.Top() - 32;
+            settings_scroll_offset_ = std::clamp(settings_scroll_offset_ + (y < thumb.top ? -page : page), 0.f, settings_scroll_max_);
+        }
+        return;
+    }
+    y -= page_translation_y_;
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    if (settings_section_ == license) {
+        const auto view = license_.Content();
+        const auto layout = WatchmanLicense::Arrange(m,license_,view,settings_scroll_offset_);
+        license_focus_ = -1;
+        license_.editing = license_.Entry() && hit(layout.input);
+        license_.selected = license_.editing;
+        if (license_.editing) SetFocus(hwnd);
+        for (size_t i=0; i<layout.buttons.size(); ++i) {
+            if (!hit(layout.buttons[i])) continue;
+            ApplyLicenseAction(view.actions[i].action);
+            SetFocus(hwnd);
+            break;
+        }
+        return;
+    }
+#endif
+    const auto toggle = [&](const Rect& row, bool& value) {
+        if (!hit(row)) return false;
+        if (animate_navigation_ && &value != &d.traffic_warning_gigabytes) {
+            const auto now = MainGraphicsTime();
+            settings_toggle_from_ = SettingsTogglePosition(value, now);
+            settings_sliding_toggle_ = &value;
+            settings_toggle_at_ms_ = now;
+        }
+        value = !value;
+        MarkPreferencesDirty();
+        return true;
+    };
+    if (settings_section_ == general) {
+        const auto g = GetGeneral(m, settings_scroll_offset_, show_gpu_picker_);
+        if (toggle(g.startup, d.autostart_enabled) || toggle(g.units, d.use_bits_per_second) ||
+            toggle(g.gauges, d.hide_hardware_gauges)) return;
+        const int theme = ThemePickerLayout::HitTest(g.theme, float(x), float(y));
+        if (hit(g.limit)) {
+            SetFocus(hwnd);
+            BeginSettingsNumericInput(SettingsNumericField::MonthlyDataLimit, 0);
+            settings_numeric_text_ = LimitInGiB(d.monthly_data_limit_bytes);
+        } else if (theme >= 0 && d.theme != static_cast<ThemeMode>(theme)) {
+            d.theme = static_cast<ThemeMode>(theme);
+            MarkPreferencesDirty();
+        } else if (show_gpu_picker_ && hit(g.gpu)) {
+            gpu_picker_requested_ = true;
+        } else if (hit(g.adapter)) {
+            settings_network_adapters_ = engine.GetNetworkAdapters();
+            network_adapter_picker_requested_ = true;
+        }
+        return;
+    }
+    if (settings_section_ == alerts) {
+        const auto w = GetMeasuredWarningsLayout(m.Left(), m.Right(), m.y, settings_scroll_offset_);
+        const float link_top = w.CpuSetupLinkTop(), link_left = w.CpuSetupLinkLeft();
+        if (settings_cpu_unavailable_ && hit(RectF(link_left, link_top, link_left + 62, link_top + 20))) {
+            settings_cpu_setup_open_ = !settings_cpu_setup_open_;
+            if (settings_cpu_setup_open_) {
+                const auto expanded = GetMeasuredWarningsLayout(m.Left(), m.Right(), m.y, settings_scroll_offset_);
+                settings_scroll_offset_ += std::max(0.0f, expanded.cpu_help_bottom + page_translation_y_ - m.Bottom() + 8.0f);
+            }
+            return;
+        }
+        if (toggle(RectF(m.Left(), w.alert_top, m.Right(), w.alert_bot), d.alerts_enabled)) return;
+        const auto rules = d.Rules();
+        for (int i = 0; i < w.rule_count; ++i) {
+            const auto& rule = rules[i];
+            const float top = w.row[i], input = top + w.input_offset;
+            if (toggle(RectF(m.Left(), top, w.compact ? w.input_left - 4 : m.Right(),
+                    top + (w.compact ? w.row_h : w.input_offset)), rule.enabled)) return;
+            if (w.compact && toggle(RectF(w.unit_right + 4, top, m.Right(), top + w.row_h), rule.enabled)) return;
+            if (hit(RectF(w.input_left, input, w.input_right, input + w.control_h))) {
+                SetFocus(hwnd);
+                BeginSettingsNumericInput(rule.field, rule.threshold);
+                return;
+            }
+            if (i == 0 && toggle(RectF(w.unit_left, input, w.unit_right, input + w.control_h), d.traffic_warning_gigabytes)) return;
+        }
+        return;
+    }
+
+    const auto edit_colors = [&](Rect card, const auto& defaults, auto color_at) {
+        for (int i = 0; i < static_cast<int>(defaults.size()); ++i) {
+            const auto row = ColorRow(card, i);
+            auto& value = color_at(i);
+            if (hit(ColorPicker(row))) {
+#ifdef WATCHMAN_STARTUP_RECOVERY_TESTING
+                if (test_selected_color_ != CLR_INVALID) {
+                    value = std::exchange(test_selected_color_, CLR_INVALID);
+                    MarkPreferencesDirty();
+                    return true;
+                }
+#endif
+                static constexpr const wchar_t* names[] = {L"Value color", L"Upload color", L"Download color", L"CPU color", L"Memory color"};
+                const bool taskbar_page = settings_section_ == taskbar;
+                popup_.Color(names[i], value == CLR_INVALID ? defaults[i] : value,
+                    [this, taskbar_page, i](COLORREF color) {
+                        if (!settings_open_) return;
+                        if (taskbar_page) preferences_draft_.taskbar_appearance.colors[i] = color;
+                        else *preferences_draft_.FloatingColors()[i] = color;
+                        MarkPreferencesDirty();
+                    });
+                return true;
+            }
+            if (hit(ResetColor(row)) && value != CLR_INVALID) {
+                value = CLR_INVALID;
+                MarkPreferencesDirty();
+                return true;
+            }
+        }
+        return false;
+    };
+    if (settings_section_ == taskbar) {
+        const auto page = GetTaskbar(m, settings_scroll_offset_);
+        if (toggle(page.enabled, d.widget_enabled)) return;
+        for (int i = 0; i < std::size(settings_modes); ++i) {
+            if (hit(Option(page.mode, i, 3)) && d.widget_mode != settings_modes[i]) {
+                d.widget_mode = settings_modes[i];
+                MarkPreferencesDirty();
+                return;
+            }
+        }
+        for (int i = 0; i < std::size(settings_fonts); ++i) {
+            if (hit(Option(page.font, i, 2)) && d.taskbar_appearance.font != settings_fonts[i]) {
+                d.taskbar_appearance.font = settings_fonts[i];
+                MarkPreferencesDirty();
+                return;
+            }
+        }
+        edit_colors(page.colors, GetTaskbarDefaultColors(settings_light_taskbar_),
+            [&](int i) -> auto& { return d.taskbar_appearance.colors[i]; });
+        return;
+    }
+
+    const auto p = GetFloatingMonitorSettingsLayout(m.Left(), m.Right(), m.y, m.height, settings_scroll_offset_);
+    if (toggle(p.enabled_row, d.floating_monitor_enabled) ||
+        toggle(p.cpu_row, d.floating_monitor_show_cpu) || toggle(p.memory_row, d.floating_monitor_show_memory) ||
+        toggle(p.topmost_row, d.floating_monitor_always_on_top) || toggle(p.click_through_row, d.floating_monitor_click_through) ||
+        toggle(p.lock_row, d.floating_monitor_lock_position) || toggle(p.transparent_row, d.floating_monitor_transparent_background)) return;
+    const auto colors = d.FloatingColors();
+    if (edit_colors(p.colors_card, GetFloatingMonitorDefaultColors(), [&](int i) -> auto& { return *colors[i]; })) return;
+    for (size_t i = 0; i < p.weight_controls.size(); ++i) {
+        if (hit(p.weight_controls[i]) && d.floating_monitor_text_weight != FloatingMonitorText::weights[i]) {
+            d.floating_monitor_text_weight = FloatingMonitorText::weights[i];
+            MarkPreferencesDirty();
+            return;
+        }
+    }
+    const auto change = [&](int& current, int value) {
+        if (value != current) {
+            current = value;
+            MarkPreferencesDirty();
+        }
+    };
+    if (hit(p.font_minus) || hit(p.font_plus)) {
+        change(d.floating_monitor_font_size, FloatingMonitorLayout::ClampFontSize(
+            d.floating_monitor_font_size + (hit(p.font_minus) ? -1 : 1)));
+    } else if (!d.floating_monitor_transparent_background && (hit(p.opacity_minus) || hit(p.opacity_plus))) {
+        change(d.floating_monitor_opacity, FloatingMonitorLayout::ClampOpacity(
+            d.floating_monitor_opacity + (hit(p.opacity_minus) ? -5 : 5)));
+    } else if (hit(p.display)) {
+        floating_monitor_display_picker_requested_ = true;
+    } else if (hit(p.reset_position)) {
+        floating_monitor_reset_position_requested_ = !floating_monitor_reset_position_requested_;
+        MarkPreferencesDirty();
+    }
+}
+
 void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine) {
+    wheel_scroll_.Stop();
     if (FAILED(main_initialization_error_)) {
         const int button = GetTitlebarButtonAt(render_size_.width, x, y);
         if (button == 4) ShowWindow(hwnd, SW_MINIMIZE);
@@ -2532,7 +2866,7 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
     }
     if (welcome_tour_.IsOpen()) {
         welcome_keyboard_focus_ = false;
-        const auto layout = WatchmanWelcome::GetLayout(render_size_.width, render_size_.height);
+        const auto layout = WatchmanWelcome::GetLayout(render_size_.width, render_size_.height, welcome_tour_.PageIndex());
         ActivateWelcomeControl(WatchmanWelcome::HitTest(layout, welcome_tour_.PageIndex(),
             static_cast<float>(x), static_cast<float>(y)));
         SetFocus(hwnd);
@@ -2554,384 +2888,15 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
         }
         return;
     }
-    // 1. Settings Close click
     if (settings_open_) {
-        const SettingsModalLayout modal = GetSettingsModalLayout(render_size_);
-        const float mx = modal.x;
-        const float my = modal.y;
-        const float mw = modal.width;
-        const float mh = modal.height;
-
-        // Click outside the settings card closes it
-        if (x < mx || x > mx + mw || y < my || y > my + mh) {
-            HideSettingsEditors();
-            settings_open_ = false;
-            network_adapter_picker_requested_ = false;
-            return;
-        }
-
-        if (WatchmanWelcome::Contains(WatchmanWelcome::ReplayButton(mx, my, mw),
-                static_cast<float>(x), static_cast<float>(y))) {
-            OpenWelcomeTour();
-            SetFocus(hwnd);
-            return;
-        }
-
-        // Close button click
-        if (x >= mx + mw - 40.0f && x <= mx + mw - 15.0f && y >= my + 15.0f && y <= my + 40.0f) {
-            HideSettingsEditors();
-            settings_open_ = false;
-            network_adapter_picker_requested_ = false;
-            return;
-        }
-
-        {
-            const float nav_left = mx + 12.0f;
-            const float nav_right = mx + modal.navigation_width - 8.0f;
-            const float nav_top = my + 84.0f;
-            const float content_left = mx + modal.navigation_width + 26.0f;
-            const float content_right = mx + mw - 18.0f;
-            const float footer_top = my + mh - 58.0f;
-            const auto hit_row = [&](float top, float height) {
-                return x >= content_left && x <= content_right && y >= top && y <= top + height;
-            };
-
-            for (int section = 0; section < 4; ++section) {
-                const float row_top = nav_top + static_cast<float>(section) * 52.0f;
-                if (x >= nav_left && x <= nav_right && y >= row_top && y <= row_top + 44.0f) {
-                    CommitVisibleSettingsEditors();
-                    settings_section_ = section;
-                    settings_general_scroll_offset_ = 0.0f;
-                    settings_widgets_scroll_offset_ = 0.0f;
-                    settings_warnings_scroll_offset_ = 0.0f;
-                    settings_appearance_scroll_offset_ = 0.0f;
-                    return;
-                }
-            }
-
-            const float btn_h = 34.0f;
-            const float btn_y = footer_top + 10.0f;
-            const bool compact_footer = content_right - content_left < 320.0f;
-            const float btn_gap = compact_footer ? 8.0f : 12.0f;
-            const float rec_w = compact_footer ? 94.0f : 118.0f;
-            const float undo_w = compact_footer ? 60.0f : 72.0f;
-            const float save_w = content_right - (content_left + rec_w + btn_gap + undo_w + btn_gap);
-            const D2D1_RECT_F recommended_rect = D2D1::RectF(content_left, btn_y, content_left + rec_w, btn_y + btn_h);
-            const D2D1_RECT_F undo_rect = D2D1::RectF(content_left + rec_w + btn_gap, btn_y, content_left + rec_w + btn_gap + undo_w, btn_y + btn_h);
-            const D2D1_RECT_F save_rect = D2D1::RectF(content_right - save_w, btn_y, content_right, btn_y + btn_h);
-            if (IsPointInside(recommended_rect, x, y)) {
-                UseRecommendedPreferences();
-                return;
-            }
-            if ((preferences_dirty_ || settings_numeric_field_ != SettingsNumericField::None) && IsPointInside(undo_rect, x, y)) {
-                RestorePreferencesDraft();
-                return;
-            }
-            if ((preferences_dirty_ || settings_numeric_field_ != SettingsNumericField::None) && IsPointInside(save_rect, x, y)) {
-                CommitPreferencesDraft();
-                return;
-            }
-
-            // Changing sections, toggles, or pickers should commit a typed
-            // number before the next interaction uses the settings draft.
-            CommitVisibleSettingsEditors();
-
-            if (settings_section_ == 0) {
-                // Must match the grid-based positions in DrawSettingsModal.
-                if (y < my + 146.0f || y > footer_top - 14.0f) return;
-                const float kPad = 20.0f;
-                const float kCardGap = 12.0f;
-                const float c0_top = my - settings_general_scroll_offset_ + 148.0f;
-                const float c0_label = c0_top + 14.0f;
-                const float c0_r1 = c0_label + 24.0f;
-                const float c0_d1 = c0_r1 + 50.0f;
-                const float c0_r2 = c0_d1 + 4.0f;
-                const float c0_d2 = c0_r2 + 50.0f;
-                const float c0_r3 = c0_d2 + 4.0f;
-                const float c0_bot = c0_r3 + 50.0f + 10.0f;
-                const float c1_top = c0_bot + kCardGap;
-                const float c1_label = c1_top + 14.0f;
-                const float c1_input_top = c1_label + 22.0f;
-                const float c1_input_bot = c1_input_top + 32.0f;
-                const float c1_bot = c1_input_bot + 12.0f;
-                const float c2_top = c1_bot + kCardGap;
-                const auto theme_picker = ThemePickerLayout::Get(content_left, content_right, c2_top);
-                const int theme_hit = ThemePickerLayout::HitTest(theme_picker, static_cast<float>(x), static_cast<float>(y));
-                const float c2_bot = theme_picker.bottom;
-                const float c3_top = c2_bot + kCardGap;
-                const float c3_label = c3_top + 14.0f;
-                const float c3_dropdown = c3_label + 24.0f;
-
-                if (hit_row(c0_r1, 46.0f)) {
-                    preferences_draft_.autostart_enabled = !preferences_draft_.autostart_enabled;
-                    MarkPreferencesDirty();
-                } else if (hit_row(c0_r2, 46.0f)) {
-                    preferences_draft_.use_bits_per_second = !preferences_draft_.use_bits_per_second;
-                    MarkPreferencesDirty();
-                } else if (hit_row(c0_r3, 46.0f)) {
-                    preferences_draft_.hide_hardware_gauges = !preferences_draft_.hide_hardware_gauges;
-                    MarkPreferencesDirty();
-                } else if (x >= content_left + kPad && x <= content_right - kPad && y >= c1_input_top && y <= c1_input_bot) {
-                    const uint64_t gibibyte = 1024ULL * 1024ULL * 1024ULL;
-                    const int value = static_cast<int>(std::min<uint64_t>(preferences_draft_.monthly_data_limit_bytes / gibibyte, 1000000));
-                    SetFocus(hwnd);
-                    BeginSettingsNumericInput(SettingsNumericField::MonthlyDataLimit, value);
-                } else if (theme_hit >= 0) {
-                    preferences_draft_.theme = static_cast<ThemeMode>(theme_hit);
-                    MarkPreferencesDirty();
-                } else if (x >= content_left && x <= content_right && y >= c3_dropdown && y <= c3_dropdown + 38.0f) {
-                    CommitVisibleSettingsEditors();
-                    settings_network_adapters_ = engine.GetNetworkAdapters();
-                    network_adapter_picker_requested_ = true;
-                }
-                return;
-            }
-
-            if (settings_section_ == 1) {
-                const float widgets_content_left = mx + modal.navigation_width + 20.0f;
-                const float widgets_content_right = mx + mw - 18.0f;
-                const auto unscrolled = GetWidgetsSettingsLayout(widgets_content_left, widgets_content_right, my);
-                settings_widgets_scroll_max_ = std::max(0.0f, unscrolled.fl_bot - (footer_top - 14.0f));
-                settings_widgets_scroll_offset_ = std::clamp(settings_widgets_scroll_offset_, 0.0f, settings_widgets_scroll_max_);
-                if (y < my + 76.0f || y > footer_top - 14.0f) return;
-                const WidgetsSettingsLayout w = GetWidgetsSettingsLayout(
-                    widgets_content_left,
-                    widgets_content_right,
-                    my - settings_widgets_scroll_offset_
-                );
-                const auto hit_widgets_row = [&](float top, float height) {
-                    return x >= w.card_left && x <= w.card_right && y >= top && y <= top + height;
-                };
-                if (hit_widgets_row(w.tb_r1, w.row_h)) {
-                    preferences_draft_.widget_enabled = !preferences_draft_.widget_enabled;
-                } else if (hit_widgets_row(w.tb_mode_row[0], w.tb_mode_row_h)) {
-                    preferences_draft_.widget_mode = TaskbarWidgetMode::Network;
-                } else if (hit_widgets_row(w.tb_mode_row[1], w.tb_mode_row_h)) {
-                    preferences_draft_.widget_mode = TaskbarWidgetMode::System;
-                } else if (hit_widgets_row(w.tb_mode_row[2], w.tb_mode_row_h)) {
-                    preferences_draft_.widget_mode = TaskbarWidgetMode::All;
-                } else if (hit_widgets_row(w.fl_row[0], w.fl_row_h)) {
-                    preferences_draft_.floating_monitor_enabled = !preferences_draft_.floating_monitor_enabled;
-                } else if (hit_widgets_row(w.fl_row[1], w.fl_row_h)) {
-                    preferences_draft_.floating_monitor_always_on_top = !preferences_draft_.floating_monitor_always_on_top;
-                } else if (hit_widgets_row(w.fl_row[2], w.fl_row_h)) {
-                    preferences_draft_.floating_monitor_click_through = !preferences_draft_.floating_monitor_click_through;
-                } else if (hit_widgets_row(w.fl_details_top, w.fl_details_bot - w.fl_details_top)) {
-                    settings_section_ = 3;
-                    settings_appearance_scroll_offset_ = 0.0f;
-                    return;
-                } else {
-                    return;
-                }
-                MarkPreferencesDirty();
-                return;
-            }
-
-            if (settings_section_ == 2) {
-                const float warnings_content_left = mx + modal.navigation_width + 20.0f;
-                const float warnings_content_right = mx + mw - 18.0f;
-                const float warnings_view_bottom = footer_top - 14.0f;
-                if (y < my + 148.0f || y > warnings_view_bottom) return;
-                const WarningsSettingsLayout unscrolled = GetMeasuredWarningsLayout(
-                    warnings_content_left, warnings_content_right, my
-                );
-                settings_warnings_scroll_max_ = std::max(0.0f, unscrolled.info_bot - warnings_view_bottom);
-                settings_warnings_scroll_offset_ = std::clamp(
-                    settings_warnings_scroll_offset_, 0.0f, settings_warnings_scroll_max_
-                );
-                const WarningsSettingsLayout w = GetMeasuredWarningsLayout(
-                    warnings_content_left,
-                    warnings_content_right,
-                    my, settings_warnings_scroll_offset_
-                );
-
-                if (x >= w.card_left && x <= w.card_right && y >= w.alert_top && y <= w.alert_bot) {
-                    preferences_draft_.alerts_enabled = !preferences_draft_.alerts_enabled;
-                    MarkPreferencesDirty();
-                    return;
-                }
-
-                bool* enabled_values[] = {
-                    &preferences_draft_.traffic_warning_enabled,
-                    &preferences_draft_.memory_warning_enabled,
-                    &preferences_draft_.cpu_temp_warning_enabled,
-                    &preferences_draft_.gpu_temp_warning_enabled,
-                    &preferences_draft_.disk_temp_warning_enabled,
-                    &preferences_draft_.mainboard_temp_warning_enabled
-                };
-                int* threshold_values[] = {
-                    &preferences_draft_.traffic_warning_threshold,
-                    &preferences_draft_.memory_warning_threshold,
-                    &preferences_draft_.cpu_temp_warning_threshold,
-                    &preferences_draft_.gpu_temp_warning_threshold,
-                    &preferences_draft_.disk_temp_warning_threshold,
-                    &preferences_draft_.mainboard_temp_warning_threshold
-                };
-                const SettingsNumericField numeric_fields[] = {
-                    SettingsNumericField::TrafficWarning,
-                    SettingsNumericField::MemoryWarning,
-                    SettingsNumericField::CpuTemperatureWarning,
-                    SettingsNumericField::GpuTemperatureWarning,
-                    SettingsNumericField::DiskTemperatureWarning,
-                    SettingsNumericField::MainboardTemperatureWarning
-                };
-                for (int index = 0; index < w.rule_count; ++index) {
-                    const float row_top = w.row[index];
-                    if (x < w.card_left || x > w.card_right || y < row_top || y > row_top + w.row_h) {
-                        continue;
-                    }
-                    if (x >= w.toggle_left && x <= w.toggle_right && y <= row_top + 36.0f) {
-                        *enabled_values[index] = !*enabled_values[index];
-                        MarkPreferencesDirty();
-                    } else if (x >= w.input_left && x <= w.input_right && y >= row_top + 48.0f && y <= row_top + 80.0f) {
-                        SetFocus(hwnd);
-                        BeginSettingsNumericInput(numeric_fields[index], *threshold_values[index]);
-                    } else if (index == 0 && x >= w.unit_left && x <= w.unit_right && y >= row_top + 48.0f && y <= row_top + 80.0f) {
-                        preferences_draft_.traffic_warning_gigabytes = !preferences_draft_.traffic_warning_gigabytes;
-                        MarkPreferencesDirty();
-                    }
-                    return;
-                }
-                return;
-            }
-
-            if (settings_section_ == 3) {
-                const auto layout = GetFloatingMonitorSettingsLayout(
-                    mx + modal.navigation_width + 20.0f, mx + mw - 18.0f,
-                    my, mh, settings_appearance_scroll_offset_
-                );
-                settings_appearance_scroll_offset_ = layout.scroll_offset;
-                settings_appearance_scroll_max_ = layout.scroll_max;
-                if (y < layout.view_top || y > layout.view_bottom) return;
-
-                if (IsPointInside(layout.cpu_row, x, y)) {
-                    preferences_draft_.floating_monitor_show_cpu = !preferences_draft_.floating_monitor_show_cpu;
-                    MarkPreferencesDirty();
-                    return;
-                }
-                if (IsPointInside(layout.memory_row, x, y)) {
-                    preferences_draft_.floating_monitor_show_memory = !preferences_draft_.floating_monitor_show_memory;
-                    MarkPreferencesDirty();
-                    return;
-                }
-                if (IsPointInside(layout.lock_row, x, y)) {
-                    preferences_draft_.floating_monitor_lock_position = !preferences_draft_.floating_monitor_lock_position;
-                    MarkPreferencesDirty();
-                    return;
-                }
-                if (IsPointInside(layout.transparent_row, x, y)) {
-                    preferences_draft_.floating_monitor_transparent_background = !preferences_draft_.floating_monitor_transparent_background;
-                    MarkPreferencesDirty();
-                    return;
-                }
-                if (IsPointInside(layout.opacity_minus, x, y) || IsPointInside(layout.opacity_plus, x, y)) {
-                    const int delta = IsPointInside(layout.opacity_minus, x, y) ? -5 : 5;
-                    preferences_draft_.floating_monitor_opacity = FloatingMonitorLayout::ClampOpacity(preferences_draft_.floating_monitor_opacity + delta);
-                    MarkPreferencesDirty();
-                    return;
-                }
-                if (IsPointInside(layout.reset_position, x, y)) {
-                    floating_monitor_reset_position_requested_ = true;
-                    MarkPreferencesDirty();
-                    return;
-                }
-
-                const auto defaults = GetFloatingMonitorDefaultColors();
-                COLORREF* colors[] = {
-                    &preferences_draft_.floating_monitor_text_color,
-                    &preferences_draft_.floating_monitor_upload_color,
-                    &preferences_draft_.floating_monitor_download_color,
-                    &preferences_draft_.floating_monitor_cpu_color,
-                    &preferences_draft_.floating_monitor_memory_color
-                };
-                for (size_t index = 0; index < layout.color_count; ++index) {
-                    if (IsPointInside(layout.color_controls[index], x, y)) {
-                        ChooseAppearanceColor(hwnd, *colors[index], defaults[index]);
-                        return;
-                    }
-                }
-                for (size_t index = 0; index < layout.weight_controls.size(); ++index) {
-                    if (IsPointInside(layout.weight_controls[index], x, y)) {
-                        const auto weight = FloatingMonitorText::weights[index];
-                        if (preferences_draft_.floating_monitor_text_weight != weight) {
-                            preferences_draft_.floating_monitor_text_weight = weight;
-                            MarkPreferencesDirty();
-                        }
-                        return;
-                    }
-                }
-                if (IsPointInside(layout.font_minus, x, y) || IsPointInside(layout.font_plus, x, y)) {
-                    const int delta = IsPointInside(layout.font_minus, x, y) ? -1 : 1;
-                    preferences_draft_.floating_monitor_font_size = FloatingMonitorLayout::ClampFontSize(preferences_draft_.floating_monitor_font_size + delta);
-                    MarkPreferencesDirty();
-                }
-                return;
-            }
-        }
-
-        const float nav_left = mx + 14.0f;
-        const float nav_right = mx + modal.navigation_width - 10.0f;
-        const float nav_top = my + 82.0f;
-        for (int section = 0; section < 4; ++section) {
-            const float row_top = nav_top + static_cast<float>(section) * 40.0f;
-            if (x >= nav_left && x <= nav_right && y >= row_top && y <= row_top + 34.0f) {
-                settings_section_ = section;
-                return;
-            }
-        }
-
-        const float content_left = mx + modal.navigation_width + 20.0f;
-        const float content_right = mx + mw - 22.0f;
-        const auto hit_row = [&](float top) {
-            return x >= content_left && x <= content_right && y >= top && y <= top + 34.0f;
-        };
-
-        if (settings_section_ == 0) {
-            if (hit_row(my + 145.0f)) {
-                autostart_enabled_ = !autostart_enabled_;
-            }
-
-            const float theme_top = my + 240.0f;
-            if (y >= theme_top && y <= theme_top + 28.0f) {
-                const float option_width = (content_right - content_left) / UIStyle::theme_count;
-                for (int i = 0; i < UIStyle::theme_count; ++i) {
-                    const float option_left = content_left + option_width * static_cast<float>(i);
-                    if (x >= option_left && x <= option_left + option_width) {
-                        SetTheme(static_cast<ThemeMode>(i));
-                        return;
-                    }
-                }
-            }
-
-            const float adapter_row_y = my + 319.0f;
-            if (x >= content_left && x <= content_right && y >= adapter_row_y && y <= adapter_row_y + 36.0f) {
-                settings_network_adapters_ = engine.GetNetworkAdapters();
-                network_adapter_picker_requested_ = true;
-                return;
-            }
-        } else if (settings_section_ == 1) {
-            if (hit_row(my + 145.0f)) {
-                widget_enabled_ = !widget_enabled_;
-            } else if (hit_row(my + 201.0f)) {
-                SetWidgetMode(TaskbarWidgetMode::Network);
-            } else if (hit_row(my + 257.0f)) {
-                SetWidgetMode(TaskbarWidgetMode::System);
-            } else if (hit_row(my + 313.0f)) {
-                SetWidgetMode(TaskbarWidgetMode::All);
-            } else {
-                const float adapter_row_y = my + 415.0f;
-                if (x >= content_left && x <= content_right && y >= adapter_row_y && y <= adapter_row_y + 36.0f) {
-                    settings_network_adapters_ = engine.GetNetworkAdapters();
-                    network_adapter_picker_requested_ = true;
-                    return;
-                }
-            }
-        } else if (settings_section_ == 2 && hit_row(my + 145.0f)) {
-            alerts_enabled_ = !alerts_enabled_;
-        }
+        OnSettingsClick(hwnd, x, y, engine);
         return;
     }
 
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    const auto license_badge = WatchmanLicense::Badge(render_size_.width);
+    if (license_badge.right > 0 && IsPointInside(license_badge,x,y)) { OpenLicensePreview(); return; }
+#endif
     // 2. Title bar buttons clicks
     if (y >= 0 && y <= static_cast<int>(UIStyle::TITLEBAR_HEIGHT)) {
         const int titlebar_button = GetTitlebarButtonAt(
@@ -2944,17 +2909,9 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
         } else if (titlebar_button == 1) { // Globe (website)
             ShellExecuteW(nullptr, L"open", L"https://watchman.blinkeye.app/", nullptr, nullptr, SW_SHOWNORMAL);
         } else if (titlebar_button == 2) { // Gear (settings modal)
-            if (data_limit_edit_) {
-                ShowWindow(data_limit_edit_, SW_HIDE);
-            }
+            limit_editor_ = {};
             settings_open_ = true;
-            settings_section_ = 0;
-            settings_widgets_scroll_offset_ = 0.0f;
-            settings_widgets_scroll_max_ = 0.0f;
-            settings_warnings_scroll_offset_ = 0.0f;
-            settings_warnings_scroll_max_ = 0.0f;
-            settings_appearance_scroll_offset_ = 0.0f;
-            settings_appearance_scroll_max_ = 0.0f;
+            settings_section_ = SettingsLayout::general;
             settings_network_adapters_ = engine.GetNetworkAdapters();
             BeginSettingsSession();
         } else if (titlebar_button == 3) { // Theme
@@ -2986,7 +2943,14 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
     if (y < ContentViewportTop() || y >= ContentViewportBottom()) {
         return;
     }
-    y += static_cast<int>(CurrentContentScroll());
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    if (LicensePaused() && active_tab_ != ActiveTab::Data && active_tab_ != ActiveTab::Tools) {
+        if (IsPointInside(WatchmanLicense::PausedButton(render_size_.width),x,y)) OpenLicensePreview();
+        else if (IsPointInside(WatchmanLicense::HistoryButton(render_size_.width),x,y)) SetActiveTab(ActiveTab::Data);
+        return;
+    }
+#endif
+    y += static_cast<int>(ContentDrawOffset());
 
     // 4. Tab specific contents clicks
     if (active_tab_ == ActiveTab::Dashboard) {
@@ -3055,20 +3019,20 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
             render_size_.width,
             render_size_.height
         );
-        const TrafficHistorySnapshot history = engine.GetTrafficHistorySnapshot();
+        const auto& years = data_picker_years_;
 
         auto invalidate_data = [&]() {
             InvalidateRect(hwnd, nullptr, FALSE);
         };
         auto set_picker_year_index = [&]() {
             const auto it = std::find(
-                history.available_years.begin(),
-                history.available_years.end(),
+                years.begin(),
+                years.end(),
                 data_history_year_
             );
-            const int selected_index = it == history.available_years.end()
+            const int selected_index = it == years.end()
                 ? 0
-                : static_cast<int>(std::distance(history.available_years.begin(), it));
+                : static_cast<int>(std::distance(years.begin(), it));
             data_picker_page_ = data_range_idx_ == 3 ? selected_index / 12 : selected_index;
         };
         if (data_picker_open_ || data_picker_visibility_ > 0.001f) {
@@ -3084,42 +3048,41 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
                 return;
             }
 
-            const D2D1_RECT_F picker = GetDataPickerRect(layout, monthly_picker, history.available_years.size());
+            const float offset = ContentDrawOffset();
+            const D2D1_RECT_F picker = GetDataPickerRect(layout, monthly_picker, years.size(),
+                ContentViewportTop() + offset, ContentViewportBottom() + offset);
             if (x < picker.left || x > picker.right || y < picker.top || y > picker.bottom) {
                 SetDataPickerOpen(false);
                 invalidate_data();
                 return;
             }
 
-            if (history.available_years.empty()) {
+            if (years.empty()) {
                 return;
             }
 
-            const float nav_top = picker.top + 14.0f;
-            const float nav_bottom = nav_top + 28.0f;
-            const bool previous_clicked = x >= picker.left + 118.0f && x <= picker.left + 146.0f &&
-                                          y >= nav_top && y <= nav_bottom;
-            const bool next_clicked = x >= picker.right - 42.0f && x <= picker.right - 14.0f &&
-                                      y >= nav_top && y <= nav_bottom;
+            const auto navigation = GetDataPickerNavigation(picker);
+            const bool previous_clicked = IsPointInside(navigation.previous, x, y);
+            const bool next_clicked = IsPointInside(navigation.next, x, y);
 
             if (monthly_picker) {
                 data_picker_page_ = std::clamp(
                     data_picker_page_,
                     0,
-                    static_cast<int>(history.available_years.size()) - 1
+                    static_cast<int>(years.size()) - 1
                 );
-                if (previous_clicked && data_picker_page_ > 0) {
-                    --data_picker_page_;
-                    invalidate_data();
-                    return;
-                }
-                if (next_clicked && data_picker_page_ + 1 < static_cast<int>(history.available_years.size())) {
+                if (previous_clicked && data_picker_page_ + 1 < static_cast<int>(years.size())) {
                     ++data_picker_page_;
                     invalidate_data();
                     return;
                 }
+                if (next_clicked && data_picker_page_ > 0) {
+                    --data_picker_page_;
+                    invalidate_data();
+                    return;
+                }
 
-                const int picker_year = history.available_years[data_picker_page_];
+                const int picker_year = years[data_picker_page_];
                 const float grid_x = picker.left + 14.0f;
                 const float grid_y = picker.top + 126.0f;
                 const float grid_w = picker.right - picker.left - 28.0f;
@@ -3147,23 +3110,23 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
             constexpr int kYearsPerPage = 12;
             const int page_count = std::max(
                 1,
-                static_cast<int>((history.available_years.size() + kYearsPerPage - 1) / kYearsPerPage)
+                static_cast<int>((years.size() + kYearsPerPage - 1) / kYearsPerPage)
             );
             data_picker_page_ = std::clamp(data_picker_page_, 0, page_count - 1);
-            if (previous_clicked && data_picker_page_ > 0) {
-                --data_picker_page_;
+            if (previous_clicked && data_picker_page_ + 1 < page_count) {
+                ++data_picker_page_;
                 invalidate_data();
                 return;
             }
-            if (next_clicked && data_picker_page_ + 1 < page_count) {
-                ++data_picker_page_;
+            if (next_clicked && data_picker_page_ > 0) {
+                --data_picker_page_;
                 invalidate_data();
                 return;
             }
 
             const int first_year_index = data_picker_page_ * kYearsPerPage;
             const int last_year_index = std::min(
-                static_cast<int>(history.available_years.size()),
+                static_cast<int>(years.size()),
                 first_year_index + kYearsPerPage
             );
             const float grid_x = picker.left + 14.0f;
@@ -3180,7 +3143,7 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
                 const float cell_top = grid_y + row * (cell_h + cell_gap);
                 if (x >= cell_left && x <= cell_left + cell_w &&
                     y >= cell_top && y <= cell_top + cell_h) {
-                    data_history_year_ = history.available_years[index];
+                    data_history_year_ = years[index];
                     SetDataPickerOpen(false);
                     RestartDataChartAnimation();
                     invalidate_data();
@@ -3234,9 +3197,7 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
             if (index >= 0 && index < 4) {
                 if (index != data_range_idx_) {
                     SetDataRangeIndex(index);
-                    if (data_limit_edit_) {
-                        ShowWindow(data_limit_edit_, SW_HIDE);
-                    }
+                    limit_editor_ = {};
                 }
                 if (index >= 2) {
                     set_picker_year_index();
@@ -3249,116 +3210,39 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
             return;
         }
 
-        const float trigger_width = 132.0f;
-        const float trigger_x = history_x + (history_width - trigger_width) / 2.0f;
         if ((data_range_idx_ == 2 || data_range_idx_ == 3) &&
-            x >= trigger_x && x <= trigger_x + trigger_width &&
-            y >= layout.range_y && y <= layout.range_y + 38.0f) {
-            if (data_limit_edit_) {
-                ShowWindow(data_limit_edit_, SW_HIDE);
-            }
+            IsPointInside(GetDataPeriodButton(layout, data_range_idx_ == 2), x, y)) {
+            limit_editor_ = {};
             set_picker_year_index();
             SetDataPickerOpen(true);
             invalidate_data();
             return;
         }
 
-        const float limit_input_left = layout.start_x + 16.0f;
-        const float limit_input_top = layout.limit_y + 66.0f;
-        const float limit_button_width = 82.0f;
-        const float limit_button_height = 28.0f;
-        const float limit_button_left = layout.start_x + layout.content_w - 16.0f - limit_button_width;
-        const float limit_button_top = limit_input_top + 1.0f;
-        const float limit_input_right = limit_button_left - 8.0f;
-        const float limit_input_height = 30.0f;
-        if (x >= limit_input_left && x <= limit_input_right &&
-            y >= limit_input_top && y <= limit_input_top + limit_input_height) {
-            wchar_t edit_value[64]{};
-            if (data_limit_bytes_ > 0) {
-                const double gib = static_cast<double>(data_limit_bytes_) / (1024.0 * 1024.0 * 1024.0);
-                swprintf_s(edit_value, L"%.2f", gib);
-            }
-            if (!data_limit_edit_ || !IsWindow(data_limit_edit_)) {
-                data_limit_edit_ = CreateWindowExW(
-                    0,
-                    L"EDIT",
-                    edit_value,
-                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT,
-                    static_cast<int>(limit_input_left + 4.0f),
-                    static_cast<int>(limit_input_top + 3.0f - CurrentContentScroll()),
-                    static_cast<int>(limit_input_right - limit_input_left - 8.0f),
-                    static_cast<int>(limit_input_height - 6.0f),
-                    hwnd,
-                    nullptr,
-                    GetModuleHandleW(nullptr),
-                    nullptr
-                );
-                if (data_limit_edit_) {
-                    SendMessageW(
-                        data_limit_edit_,
-                        WM_SETFONT,
-                        reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
-                        TRUE
-                    );
-                }
+        const auto input = layout.LimitField();
+        const bool button = IsPointInside(layout.LimitButton(), x, y);
+        if (button && limit_editor_.active) {
+            CommitDataLimit();
+        } else if (button || IsPointInside(input, x, y)) {
+            // The first press always starts an edit. It must never remove an existing cap.
+            SetFocus(hwnd);
+            if (!limit_editor_.active) {
+                limit_editor_ = {};
+                limit_editor_.active = true;
+                if (data_limit_bytes_) limit_editor_.text = LimitInGiB(data_limit_bytes_);
+                limit_editor_.selected = !limit_editor_.text.empty();
+                limit_editor_.caret = limit_editor_.text.size();
             } else {
-                SetWindowTextW(data_limit_edit_, edit_value);
-                SetWindowPos(
-                    data_limit_edit_,
-                    HWND_TOP,
-                    static_cast<int>(limit_input_left + 4.0f),
-                    static_cast<int>(limit_input_top + 3.0f - CurrentContentScroll()),
-                    static_cast<int>(limit_input_right - limit_input_left - 8.0f),
-                    static_cast<int>(limit_input_height - 6.0f),
-                    SWP_SHOWWINDOW
-                );
+                limit_editor_.selected = false;
+                const float column = (x - input.left - 12.f) / 7.2f;
+                limit_editor_.caret = (std::min)(limit_editor_.text.size(),
+                    static_cast<size_t>((std::max)(0.f, std::round(column))));
             }
-            if (data_limit_edit_) {
-                SetFocus(data_limit_edit_);
-            }
-            return;
+        } else {
+            limit_editor_ = {};
         }
-
-        if (x >= limit_button_left && x <= limit_button_left + limit_button_width &&
-            y >= limit_button_top && y <= limit_button_top + limit_button_height) {
-            const uint64_t gibibyte = 1024ULL * 1024ULL * 1024ULL;
-            bool accepted = false;
-            if (data_limit_edit_ && IsWindowVisible(data_limit_edit_)) {
-                wchar_t value[64]{};
-                GetWindowTextW(data_limit_edit_, value, static_cast<int>(std::size(value)));
-                wchar_t* parse_end = nullptr;
-                const double requested_gib = std::wcstod(value, &parse_end);
-                while (parse_end != nullptr && *parse_end == L' ') {
-                    ++parse_end;
-                }
-                if (value[0] == L'\0') {
-                    data_limit_bytes_ = 0;
-                    accepted = true;
-                } else if (parse_end != value && parse_end != nullptr && *parse_end == L'\0' &&
-                           std::isfinite(requested_gib) && requested_gib > 0.0) {
-                    const long double requested_bytes = static_cast<long double>(requested_gib) * gibibyte;
-                    data_limit_bytes_ = static_cast<uint64_t>(std::min(
-                        requested_bytes,
-                        static_cast<long double>(std::numeric_limits<uint64_t>::max())
-                    ));
-                    accepted = true;
-                }
-                if (!accepted) {
-                    SetFocus(data_limit_edit_);
-                    return;
-                }
-                ShowWindow(data_limit_edit_, SW_HIDE);
-            } else {
-                // Match the source action: an empty field removes the limit.
-                data_limit_bytes_ = 0;
-                accepted = true;
-            }
-            if (accepted) {
-                SaveSettings();
-                invalidate_data();
-            }
-            return;
-        }
+        invalidate_data();
+        return;
     }
 
     if (active_tab_ == ActiveTab::Apps) {
@@ -3407,12 +3291,7 @@ void AppRenderer::OnLButtonDown(HWND hwnd, int x, int y, WatchmanEngine& engine)
             return;
         }
 
-        const float btn_w = 84.0f;
-        const float btn_h = 26.0f;
-        const float btn_x = layout.side + layout.content_w - btn_w - 16.0f;
-        const float btn_y = layout.speed_test_y + 15.0f;
-
-        if (x >= btn_x && x <= btn_x + btn_w && y >= btn_y && y <= btn_y + btn_h) {
+        if (IsPointInside(SpeedActionBounds(layout), x, y)) {
             if (!engine.IsReady()) return;
             if (engine.IsSpeedTestRunning()) {
                 engine.CancelSpeedTest();
@@ -3508,138 +3387,190 @@ void AppRenderer::Render(HWND hwnd,
 #ifdef WATCHMAN_RENDER_TESTING
     ++test_main_paints_;
 #endif
-    if (main_editor_suspended_) {
-        if (IsWindow(data_limit_edit_)) ShowWindow(data_limit_edit_, SW_SHOWNOACTIVATE);
-        main_editor_suspended_ = false;
-    }
-
     // Animation duration is independent of paint count, input rate or refresh
     // rate. Numeric readings still show their real sampled values.
-    animation_alpha_ = animation_clock_.Advance(GetTickCount64());
-    anim_dl_speed_ += (static_cast<float>(dash_snap.download_speed_bps) - anim_dl_speed_) * animation_alpha_;
-    anim_ul_speed_ += (static_cast<float>(dash_snap.upload_speed_bps) - anim_ul_speed_) * animation_alpha_;
+    animation_alpha_ = animate_navigation_ ? animation_clock_.Advance(GetTickCount64()) : 1.f;
     anim_cpu_usage_ += ((CpuReadingAvailable(dash_snap) ? dash_snap.cpu_usage_percent : 0.0f) - anim_cpu_usage_) * animation_alpha_;
     const float ram_target = WatchmanLiveReadings::MemoryReady(dash_snap, GetTickCount64()) ? dash_snap.ram_usage_percent : 0.0f;
-    const float gpu_target = WatchmanLiveReadings::GpuReady(dash_snap) ? dash_snap.gpu_usage_percent : 0.0f;
+    const auto& gpu = dash_snap.gpu.Selected(monitored_gpu_id_);
+    const float gpu_target = WatchmanLiveReadings::GpuReady(dash_snap, monitored_gpu_id_) ? gpu.percent_used : 0.0f;
+    if (!(gpu.key == displayed_gpu_)) {
+        displayed_gpu_ = gpu.key;
+        anim_gpu_usage_ = gpu_target; // Never animate from a different device's value.
+    }
     anim_ram_usage_ += (ram_target - anim_ram_usage_) * animation_alpha_;
     anim_gpu_usage_ += (gpu_target - anim_gpu_usage_) * animation_alpha_;
-    UpdateContentAnimation();
+    const uint64_t frame_time = MainGraphicsTime();
+    UpdatePageTransition(frame_time);
+    if (!settings_open_ || FeedbackProgress(settings_toggle_at_ms_, frame_time, kSettingsToggleSlideMs) >= 1.0f)
+        settings_sliding_toggle_ = nullptr;
+    if (!settings_open_ || FeedbackProgress(settings_saved_at_ms_, frame_time, kSettingsSavedFadeMs) >= 1.0f)
+        settings_saved_at_ms_ = 0;
     UpdateDataPickerAnimation();
     if (active_tab_ == ActiveTab::Data) {
         if (data_chart_animation_started_ms_ == 0) {
             RestartDataChartAnimation();
         }
         const float elapsed_ms = static_cast<float>(GetTickCount64() - data_chart_animation_started_ms_);
-        data_chart_progress_ = EaseInOutQuart(elapsed_ms / 400.0f);
+        data_chart_progress_ = animate_navigation_ ? EaseInOutQuart(elapsed_ms / 400.0f) : 1.f;
     } else {
         data_chart_progress_ = 0.0f;
     }
     
-    if (chart_sample_gate_.Accept(dash_snap.sample_sequence)) {
-        speed_history_.erase(speed_history_.begin());
-        speed_history_.push_back({dash_snap.download_speed_bps / 8.0 / 1024.0,
-            dash_snap.upload_speed_bps / 8.0 / 1024.0});
-    }
-
     render_target_->BeginDraw();
     render_target_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
     D2D1_SIZE_F rt_size = render_target_->GetSize();
     render_size_ = rt_size;
 
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    using WatchmanLicense::Reveal;
+    Reveal reveal = Reveal::Hidden;
+    if (settings_open_ && settings_section_ == SettingsLayout::license) {
+#ifndef WATCHMAN_RENDER_TESTING
+        const bool on_activated_card = license_.page == WatchmanLicense::Page::Overview &&
+            license_.Activated() && !license_.Busy();
+        if ((license_.ShowOffer() || on_activated_card) && offer_feed_.Refresh(frame_time, license_.offer)) {
+            if (license_.ShowOffer() || !license_.offer.spotlight_title.empty()) license_motion_ = {};
+        }
+#endif
+        if (license_.ShowOffer()) {
+            if (license_.offer.motion != WatchmanLicense::Motion::None) reveal = Reveal::Offer;
+        } else if (license_.page == WatchmanLicense::Page::Overview && license_.Activated() && !license_.Busy()) {
+            reveal = Reveal::ActivatedCard;
+        }
+    } else if (!settings_open_ && !welcome_tour_.IsOpen() && license_.Activated() && !license_.Busy()) {
+        reveal = Reveal::Badge;
+    }
+    license_motion_.Advance(reveal, frame_time, animate_navigation_);
+#endif
+
     // 1. Draw the single app-level gradient before every translucent surface.
     DrawAppBackground(rt_size);
 
-    // 2. Render only the active tab inside the scrolling content viewport.
-    const int active_tab_index = static_cast<int>(active_tab_);
-    if (active_tab_ == ActiveTab::Network && reveal_speed_test_) {
-        const auto network_layout = GetNetworkTabLayout(rt_size.width);
-        const auto status = SpeedTestPresentation::GetStatus(speed.result.download_state, speed.result.upload_state,
-            speed.result.upload_server_confirmed, !speed.result.error_message.empty(), !speed.result.warning_message.empty());
-        const float height = !speed.Running() && status.notice ? 396.0f : network_layout.speed_test_h;
-        content_bottoms_[active_tab_index] = (std::max)(content_bottoms_[active_tab_index], network_layout.speed_test_y + height + 20.0f);
-        content_scroll_offsets_[active_tab_index] = SpeedTestView::RevealOffset(network_layout.speed_test_y, height + 20.0f,
-            ContentViewportTop(), ContentViewportBottom(), CurrentContentScroll());
-        if (!speed.Running()) reveal_speed_test_ = false;
-    }
-    ClampContentScroll(active_tab_);
-    const float scroll_offset = CurrentContentScroll();
-    content_bottoms_[active_tab_index] = ContentViewportBottom();
-    const D2D1_RECT_F content_clip = D2D1::RectF(
-        0.0f,
-        ContentViewportTop(),
-        rt_size.width,
-        ContentViewportBottom()
-    );
-    render_target_->PushAxisAlignedClip(content_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    const bool animate_content =
-        anim_content_opacity_ < 0.999f || std::abs(anim_content_translate_y_) > 0.01f;
-    ID2D1Layer* content_layer = nullptr;
-    if (animate_content &&
-        SUCCEEDED(render_target_->CreateLayer(nullptr, &content_layer))) {
-        const D2D1_LAYER_PARAMETERS content_layer_parameters = D2D1::LayerParameters(
-            D2D1::InfiniteRect(),
-            nullptr,
-            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            D2D1::Matrix3x2F::Identity(),
-            anim_content_opacity_,
-            nullptr,
-            D2D1_LAYER_OPTIONS_NONE
-        );
-        render_target_->PushLayer(content_layer_parameters, content_layer);
-    }
-    render_target_->SetTransform(D2D1::Matrix3x2F::Translation(
-        0.0f,
-        -scroll_offset + (content_layer ? anim_content_translate_y_ : 0.0f)
-    ));
-    switch (active_tab_) {
-    case ActiveTab::Dashboard:
-        DrawDashboard(rt_size, dash_snap, net_snap, hist_snap);
-        break;
-    case ActiveTab::Data:
-        DrawData(rt_size, hist_snap);
-        break;
-    case ActiveTab::Apps:
-        DrawAppMonitor(rt_size, app_snap);
-        break;
-    case ActiveTab::Network:
-        DrawNetworkHealth(rt_size, net_snap, dash_snap, speed);
-        break;
-    case ActiveTab::Tools:
-        DrawTools(rt_size, hist_snap, diagnostics_snap);
-        break;
-    }
-    render_target_->SetTransform(D2D1::Matrix3x2F::Identity());
-    if (content_layer) {
-        render_target_->PopLayer();
-        content_layer->Release();
-    }
-    render_target_->PopAxisAlignedClip();
-
-    ClampContentScroll(active_tab_);
-    DrawContentScrollbar(rt_size);
-
-    // 3. Draw Header and Footer Components after content clip so dividers stay solid
-    DrawTitlebar(rt_size);
-    DrawTabbar(rt_size);
-    DrawStatusbar(rt_size, net_snap, dash_snap);
-
-    // Render settings modal if opened
     if (settings_open_) {
-        DrawSettingsModal(rt_size, dash_snap);
+        settings_scroll_offset_ = wheel_scroll_.Advance(settings_scroll_offset_, settings_scroll_max_, frame_time);
+        mouse_y_ = mouse_client_y_;
+        update_footer_visible_ = false;
+        DrawSettingsModal(rt_size, dash_snap, frame_time);
+    } else {
+        // 2. Render only the active tab inside the scrolling content viewport.
+        const int active_tab_index = static_cast<int>(active_tab_);
+        if (active_tab_ == ActiveTab::Network && reveal_speed_test_) {
+            const auto network_layout = GetNetworkTabLayout(rt_size.width);
+            const auto status = SpeedTestPresentation::GetStatus(speed.result.download_state, speed.result.upload_state,
+                speed.result.upload_server_confirmed, !speed.result.error_message.empty(), !speed.result.warning_message.empty());
+            const float height = !speed.Running() && status.notice ? 396.0f : network_layout.speed_test_h;
+            content_bottoms_[active_tab_index] = (std::max)(content_bottoms_[active_tab_index], network_layout.speed_test_y + height + 20.0f);
+            content_scroll_offsets_[active_tab_index] = SpeedTestView::RevealOffset(network_layout.speed_test_y, height + 20.0f,
+                ContentViewportTop(), ContentViewportBottom(), CurrentContentScroll());
+            if (!speed.Running()) reveal_speed_test_ = false;
+        }
+        // A collapsed panel or a removed GPU shortens the page immediately.
+        // Bound the drawing transform and the hit targets before painting that frame.
+        if (active_tab_ == ActiveTab::Dashboard) {
+            content_bottoms_[active_tab_index] = GetDashboardLayout(rt_size.width,
+                dashboard_network_details_open_, dashboard_system_info_open_, hide_hardware_gauges_,
+                dash_snap.gpu.devices.size()).bottom;
+            ClampContentScroll(active_tab_);
+        }
+        float& offset = content_scroll_offsets_[active_tab_index];
+        offset = wheel_scroll_.Advance(offset, ContentScrollMax(active_tab_), frame_time);
+        UpdateContentPointer();
+        content_bottoms_[active_tab_index] = ContentViewportBottom();
+        const D2D1_RECT_F content_clip = D2D1::RectF(
+            0.0f,
+            ContentViewportTop(),
+            rt_size.width,
+            ContentViewportBottom()
+        );
+        render_target_->PushAxisAlignedClip(content_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+#ifdef WATCHMAN_RENDER_TESTING
+        test_painted_offset_ = ContentDrawOffset();
+#endif
+        render_target_->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -ContentDrawOffset()));
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+        if (LicensePaused() && active_tab_ != ActiveTab::Data && active_tab_ != ActiveTab::Tools) {
+            render_target_->SetTransform(D2D1::Matrix3x2F::Identity());
+            visible_app_rows_.clear();
+            DrawLicensePause(rt_size);
+        } else
+#endif
+        switch (active_tab_) {
+        case ActiveTab::Dashboard:
+            DrawDashboard(rt_size, dash_snap, net_snap, hist_snap);
+            break;
+        case ActiveTab::Data:
+            DrawData(rt_size, hist_snap);
+            break;
+        case ActiveTab::Apps:
+            DrawAppMonitor(rt_size, app_snap);
+            break;
+        case ActiveTab::Network:
+            DrawNetworkHealth(rt_size, net_snap, dash_snap, speed);
+            break;
+        case ActiveTab::Tools:
+            DrawTools(rt_size, hist_snap, diagnostics_snap);
+            break;
+        }
+        render_target_->SetTransform(D2D1::Matrix3x2F::Identity());
+        render_target_->PopAxisAlignedClip();
+
+        ClampContentScroll(active_tab_);
+        DrawContentScrollbar(rt_size);
+
+        // 3. Draw Header and Footer Components after content clip so dividers stay solid
+        DrawTitlebar(rt_size);
+        DrawTabbar(rt_size);
+        DrawStatusbar(rt_size, net_snap, dash_snap);
+        if (hovered_titlebar_btn_ == 0 && !speed_consent_open_ && !speed_details_open_ &&
+            !welcome_tour_.IsOpen() && !update_prompt_open_ && !popup_.Open()) {
+            const auto controls = GetTitlebarLayout(rt_size.width);
+            const float x = (controls.feedback_left + controls.feedback_right) * .5f;
+            const auto hint = D2D1::RectF(x - 53, 44, x + 53, 70);
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(hint, 8, 8), brush_text_primary_);
+            render_target_->DrawText(L"Send feedback", 13, format_titlebar_button_, hint, brush_active_text_);
+        }
+    }
+    if (speed_consent_open_ || speed_details_open_ || welcome_tour_.IsOpen() || update_prompt_open_) {
+        mouse_y_ = mouse_client_y_;
     }
     if (speed_consent_open_ || speed_details_open_) DrawSpeedDialog(rt_size);
-    if (welcome_tour_.IsOpen()) DrawWelcomeTour(rt_size);
+    const bool tour_animating = welcome_tour_.IsOpen() && DrawWelcomeTour(rt_size, frame_time);
     if (update_prompt_open_) DrawUpdatePrompt(rt_size);
+    if (active_tab_ == ActiveTab::Apps && !settings_open_ && !popup_.Open() &&
+        !welcome_tour_.IsOpen() && !update_prompt_open_ && GetTickCount64() < app_action_until_) {
+        const auto area = D2D1::RectF(24, ContentViewportBottom()-54, rt_size.width-24, ContentViewportBottom()-12);
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(area,16,16),brush_text_primary_);
+        render_target_->DrawText(app_action_status_.c_str(),static_cast<UINT32>(app_action_status_.size()),
+            format_theme_choice_,area,brush_active_text_,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    if (popup_.Open()) {
+        if (welcome_tour_.IsOpen() || update_prompt_open_ || speed_consent_open_ || speed_details_open_) popup_.Close();
+        else {
+            render_target_->SetTransform(D2D1::Matrix3x2F::Identity());
+            popup_.Paint(render_target_, dwrite_factory_, format_dashboard_value_, format_body_bold_,
+                format_dashboard_note_, effective_theme_ == ThemeMode::Dark, rt_size);
+        }
+    }
 
-    main_animation_active_ = content_animation_started_ms_ != 0 || data_picker_animating_ ||
-        (active_tab_ == ActiveTab::Data && (data_chart_progress_ < 1.0f || data_limit_animating_)) ||
-        (active_tab_ == ActiveTab::Dashboard && !hide_hardware_gauges_ &&
-            (std::abs(anim_cpu_usage_ - (CpuReadingAvailable(dash_snap) ? dash_snap.cpu_usage_percent : 0.0f)) > 0.1f ||
-             std::abs(anim_ram_usage_ - ram_target) > 0.1f ||
-             std::abs(anim_gpu_usage_ - gpu_target) > 0.1f));
+    const bool dashboard_animating = active_tab_ == ActiveTab::Dashboard && !hide_hardware_gauges_ &&
+        (std::abs(anim_cpu_usage_ - (CpuReadingAvailable(dash_snap) ? dash_snap.cpu_usage_percent : 0.0f)) > 0.1f ||
+         std::abs(anim_ram_usage_ - ram_target) > 0.1f ||
+         std::abs(anim_gpu_usage_ - gpu_target) > 0.1f);
+    const bool data_animating = active_tab_ == ActiveTab::Data && (data_chart_progress_ < 1.0f || data_limit_animating_);
+    const bool tab_animating = !settings_open_ && (dashboard_animating || data_animating || data_picker_animating_);
+    bool settings_animating = settings_open_ && (settings_sliding_toggle_ || settings_saved_at_ms_);
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    settings_animating |= license_motion_.Running();
+    settings_animating |= settings_open_ && settings_section_ == SettingsLayout::license &&
+        animate_navigation_ && license_.Busy();
+#endif
+    main_animation_active_ = welcome_tour_.IsOpen() ? tour_animating :
+        page_transition_started_ms_ != 0 || wheel_scroll_.Active() || tab_animating || settings_animating;
     HRESULT hr = render_target_->EndDraw();
     if (FAILED(hr)) {
+        popup_.Close();
         ReleaseMainWindowResources();
         main_initialization_error_ = hr;
         main_graphics_retry_.Failed(MainGraphicsTime());
@@ -3649,13 +3580,9 @@ void AppRenderer::Render(HWND hwnd,
     } else main_graphics_retry_.Succeeded(); // Only an accepted dashboard frame clears repeated device failures.
 }
 
-void AppRenderer::DrawWelcomeMonitorPreviews(const WatchmanWelcome::Rect& area) {
+void AppRenderer::DrawWelcomeMonitorPreviews(const WatchmanWelcome::MonitorPreviews& previews, ID2D1SolidColorBrush* ink) {
     using namespace WatchmanWelcome;
-    const auto previews = GetMonitorPreviews(area);
     if (previews.scale <= 0) return;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fill, ink;
-    if (FAILED(render_target_->CreateSolidColorBrush(D2D1::ColorF(0, 0.0f), fill.GetAddressOf())) ||
-        FAILED(render_target_->CreateSolidColorBrush(D2D1::ColorF(0, 0.0f), ink.GetAddressOf()))) return;
     const auto color = [](COLORREF value, float alpha = 1.0f) {
         return D2D1::ColorF(GetRValue(value) / 255.0f, GetGValue(value) / 255.0f, GetBValue(value) / 255.0f, alpha);
     };
@@ -3671,8 +3598,11 @@ void AppRenderer::DrawWelcomeMonitorPreviews(const WatchmanWelcome::Rect& area) 
             D2D1::RectF(0, 0, Width(bounds) / previews.scale, Height(bounds) / previews.scale),
             brush_text_secondary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
+    const auto alignment_note = format_dashboard_note_->GetTextAlignment();
+    format_dashboard_note_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     caption(previews.taskbar_label, taskbar_caption);
     caption(previews.floating_label, floating_caption);
+    format_dashboard_note_->SetTextAlignment(alignment_note);
 
     const bool light = effective_theme_ == ThemeMode::Light;
     const COLORREF shadow = light ? RGB(255, 255, 255) : RGB(0, 0, 0);
@@ -3686,19 +3616,19 @@ void AppRenderer::DrawWelcomeMonitorPreviews(const WatchmanWelcome::Rect& area) 
             shadow_rect.top += 1;
             shadow_rect.bottom += 1;
             ink->SetColor(color(shadow, 0.90f));
-            render_target_->DrawText(text, length, format, shadow_rect, ink.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            render_target_->DrawText(text, length, format, shadow_rect, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         ink->SetColor(color(value));
-        render_target_->DrawText(text, length, format, rect, ink.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        render_target_->DrawText(text, length, format, rect, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
 
     // Use the real taskbar geometry, font, colors and two rows of numbers.
     const auto size = TaskbarWidgetLayout::PreferredSize(TaskbarWidgetMode::All, false, 36, 96);
     const auto taskbar = TaskbarWidgetLayout::Get(size.width, size.height, TaskbarWidgetMode::All, false, 96);
     at(previews.taskbar);
-    fill->SetColor(D2D1::ColorF(light ? 0xF3F3F3 : 0x202020));
+    ink->SetColor(D2D1::ColorF(light ? 0xF3F3F3 : 0x202020));
     render_target_->FillRoundedRectangle(D2D1::RoundedRect(
-        D2D1::RectF(0, 0, static_cast<float>(size.width), static_cast<float>(size.height)), 4, 4), fill.Get());
+        D2D1::RectF(0, 0, static_cast<float>(size.width), static_cast<float>(size.height)), 4, 4), ink);
     const auto alignment = format_widget_->GetTextAlignment();
     format_widget_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     const COLORREF values = light ? RGB(38, 49, 58) : RGB(255, 255, 255);
@@ -3722,9 +3652,9 @@ void AppRenderer::DrawWelcomeMonitorPreviews(const WatchmanWelcome::Rect& area) 
     at(previews.floating);
     const int floating_width = FloatingMonitorLayout::Width(FloatingMonitorLayout::default_font_size);
     const int floating_height = FloatingMonitorLayout::Height();
-    fill->SetColor(color(FloatingMonitorLayout::panel_background_color, 0.92f));
+    ink->SetColor(color(FloatingMonitorLayout::panel_background_color, 0.92f));
     render_target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0,
-        static_cast<float>(floating_width), static_cast<float>(floating_height)), 6, 6), fill.Get());
+        static_cast<float>(floating_width), static_cast<float>(floating_height)), 6, 6), ink);
     const auto floating = FloatingMonitorLayout::Get(floating_width, floating_height);
     const COLORREF white = FloatingMonitorLayout::default_text_color;
     draw(L"UP", floating.upload_label, format_floating_preview_, white, false);
@@ -3736,134 +3666,6 @@ void AppRenderer::DrawWelcomeMonitorPreviews(const WatchmanWelcome::Rect& area) 
     draw(L"MEM", floating.memory_label, format_floating_preview_, white, false);
     draw(sample_memory, floating.memory_value, format_floating_preview_, white, false);
     render_target_->SetTransform(previous);
-}
-
-void AppRenderer::DrawWelcomeTour(D2D1_SIZE_F rt_size) {
-    using namespace WatchmanWelcome;
-    const auto layout = GetLayout(rt_size.width, rt_size.height);
-    const auto rect = [](const Rect& value) { return D2D1::RectF(value.left, value.top, value.right, value.bottom); };
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> overlay, surface, tint;
-    if (SUCCEEDED(render_target_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.65f), overlay.GetAddressOf()))) {
-        render_target_->FillRectangle(D2D1::RectF(0, 0, rt_size.width, rt_size.height), overlay.Get());
-    }
-    auto color = palette_.CardBackground;
-    color.a = 1.0f;
-    render_target_->CreateSolidColorBrush(color, surface.GetAddressOf());
-    render_target_->CreateSolidColorBrush(effective_theme_ == ThemeMode::Light ?
-        D2D1::ColorF(0xEFF6FF) : D2D1::ColorF(0x0C2035), tint.GetAddressOf());
-    const auto card = D2D1::RoundedRect(rect(layout.card), 20.0f, 20.0f);
-    render_target_->FillRoundedRectangle(card, surface ? surface.Get() : brush_popup_bg_);
-    render_target_->DrawRoundedRectangle(card, brush_card_border_, 1.0f);
-
-    float brand_left = layout.brand.left;
-    if (titlebar_logo_bitmap_) {
-        render_target_->DrawBitmap(titlebar_logo_bitmap_, D2D1::RectF(brand_left, layout.brand.top,
-            brand_left + 24, layout.brand.bottom), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        brand_left += 32;
-    }
-    render_target_->DrawText(L"WATCHMAN", 8, format_titlebar_title_,
-        D2D1::RectF(brand_left, layout.brand.top, layout.brand.right, layout.brand.bottom),
-        brush_text_primary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    const std::wstring step = L"Quick start  /  " + std::to_wstring(welcome_tour_.PageIndex() + 1) +
-        L" of " + std::to_wstring(page_count);
-    render_target_->DrawText(step.c_str(), static_cast<UINT32>(step.size()), format_dashboard_note_,
-        rect(layout.step), brush_text_secondary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-
-    // Numbered monitor previews and lightweight tray/Apps illustrations.
-    // Samples are labelled; only Skip, Back and Next are interactive.
-    if (Height(layout.illustration) > 0) {
-        const auto& art = layout.illustration;
-        render_target_->FillRoundedRectangle(D2D1::RoundedRect(rect(art), 12, 12), tint ? tint.Get() : brush_active_);
-        render_target_->PushAxisAlignedClip(rect(art), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        const float cx = (art.left + art.right) / 2, cy = (art.top + art.bottom) / 2;
-        const float scale = std::min(Height(art) / 80.0f, Width(art) / 300.0f);
-        const auto p = [&](float x, float y) { return D2D1::Point2F(cx + x * scale, cy + y * scale); };
-        const auto r = [&](float left, float top, float right, float bottom) {
-            return D2D1::RectF(cx + left * scale, cy + top * scale, cx + right * scale, cy + bottom * scale);
-        };
-        const auto line = [&](float x1, float y1, float x2, float y2, ID2D1Brush* brush) {
-            render_target_->DrawLine(p(x1, y1), p(x2, y2), brush, 1.5f);
-        };
-        const auto box = [&](float left, float top, float right, float bottom) {
-            const auto bounds = D2D1::RoundedRect(r(left, top, right, bottom), 6 * scale, 6 * scale);
-            render_target_->FillRoundedRectangle(bounds, surface ? surface.Get() : brush_popup_bg_);
-            render_target_->DrawRoundedRectangle(bounds, brush_accent_dl_, 1.5f);
-        };
-        if (welcome_tour_.PageIndex() == 0) {
-            DrawWelcomeMonitorPreviews(art);
-        } else if (welcome_tour_.PageIndex() == 1) {
-            box(-136, 19, 136, 33); // Windows tray strip.
-            line(-120, 28, -114, 23, brush_text_secondary_);
-            line(-114, 23, -108, 28, brush_text_secondary_);
-            render_target_->FillEllipse(D2D1::Ellipse(p(-88, 26), 4 * scale, 4 * scale), brush_accent_dl_);
-            box(-46, -32, 116, 13); // The right-click menu.
-            for (float y : {-21.0f, -9.0f, 3.0f}) {
-                render_target_->FillEllipse(D2D1::Ellipse(p(-32, y), 2 * scale, 2 * scale), brush_accent_dl_);
-                line(-20, y, 97, y, brush_text_secondary_);
-            }
-            DrawVectorIcon(render_target_, VectorIcon::Close, r(-126, -24, -100, 2), brush_text_secondary_);
-        } else {
-            for (int index = 0; index < 3; ++index) {
-                const float y = -22.0f + index * 22.0f;
-                render_target_->DrawRoundedRectangle(D2D1::RoundedRect(r(-124, y - 6, -110, y + 7), 3, 3), brush_text_secondary_, 1.0f);
-                render_target_->FillRoundedRectangle(D2D1::RoundedRect(r(-98, y - 4, 26 - index * 30.0f, y + 4), 3, 3), brush_accent_dl_);
-            }
-            const D2D1_POINT_2F shield[] = {p(90, -30), p(115, -20), p(111, 9), p(90, 29), p(69, 9), p(65, -20), p(90, -30)};
-            for (size_t index = 1; index < std::size(shield); ++index) render_target_->DrawLine(
-                shield[index - 1], shield[index], brush_accent_dl_, 2.0f);
-            line(78, -1, 87, 8, brush_accent_dl_); line(87, 8, 103, -10, brush_accent_dl_);
-        }
-        render_target_->PopAxisAlignedClip();
-    }
-
-    const float text_width = Width(layout.body);
-    if (welcome_text_page_ != welcome_tour_.PageIndex() || welcome_text_width_ != text_width ||
-        std::any_of(welcome_text_.begin(), welcome_text_.end(), [](const SettingsText::Paragraph& value) { return !value.layout; })) {
-        IDWriteTextFormat* formats[text_count] = {format_welcome_title_, format_body_, format_body_bold_, format_body_, format_dashboard_note_};
-        for (int index = 0; index < text_count; ++index) SettingsText::CreateParagraph(dwrite_factory_, formats[index],
-            pages[welcome_tour_.PageIndex()].text[static_cast<size_t>(index)], TextWidth(layout, index), welcome_text_[static_cast<size_t>(index)]);
-        welcome_text_page_ = welcome_tour_.PageIndex();
-        welcome_text_width_ = text_width;
-    }
-    std::array<float, text_count> heights{};
-    for (size_t index = 0; index < heights.size(); ++index) heights[index] = welcome_text_[index].height;
-    const auto content = GetContent(layout, heights, welcome_scroll_);
-    welcome_scroll_ = content.scroll;
-    welcome_scroll_max_ = content.scroll_max;
-    render_target_->PushAxisAlignedClip(rect(layout.body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    render_target_->FillRoundedRectangle(D2D1::RoundedRect(rect(content.tip_card), 12, 12), tint ? tint.Get() : brush_active_);
-    for (int index = 0; index < text_count; ++index) {
-        const auto& paragraph = welcome_text_[static_cast<size_t>(index)];
-        const auto& area = content.text[static_cast<size_t>(index)];
-        if (paragraph.layout) render_target_->DrawTextLayout(D2D1::Point2F(area.left, area.top), paragraph.layout.Get(),
-            index == Title || index == TipTitle ? brush_text_primary_ : brush_text_secondary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    }
-    render_target_->PopAxisAlignedClip();
-    if (content.scroll_max > 0) {
-        const float track = Height(layout.body);
-        const float thumb = std::max(20.0f, track * track / (track + content.scroll_max));
-        const float top = layout.body.top + (track - thumb) * content.scroll / content.scroll_max;
-        render_target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(layout.body.right + 6, top,
-            layout.body.right + 9, top + thumb), 1.5f, 1.5f), brush_text_secondary_);
-    }
-    const auto button = [&](const Rect& bounds, const wchar_t* label, Control control, bool primary) {
-        const auto area = rect(bounds);
-        const bool hover = Contains(bounds, static_cast<float>(mouse_x_), static_cast<float>(mouse_y_));
-        render_target_->FillRoundedRectangle(D2D1::RoundedRect(area, 9, 9), primary ? brush_action_bg_ :
-            hover ? brush_active_ : (surface ? surface.Get() : brush_popup_bg_));
-        if (control != Control::Skip) render_target_->DrawRoundedRectangle(D2D1::RoundedRect(area, 9, 9), brush_card_border_, 1.0f);
-        render_target_->DrawText(label, static_cast<UINT32>(wcslen(label)), format_welcome_button_, area,
-            primary ? brush_tooltip_text_ : brush_text_primary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        if (welcome_keyboard_focus_ && welcome_tour_.Focused() == control) render_target_->DrawRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(area.left - 3, area.top - 3, area.right + 3, area.bottom + 3), 12, 12), brush_text_primary_, 1.5f);
-    };
-    button(layout.skip, L"Skip", Control::Skip, false);
-    if (welcome_tour_.CanGoBack()) button(layout.back, L"Back", Control::Back, false);
-    button(layout.next, welcome_tour_.NextLabel(), Control::Next, true);
-    const float center = (layout.back.right + layout.next.left) / 2;
-    for (int index = 0; index < page_count; ++index) render_target_->FillEllipse(D2D1::Ellipse(
-        D2D1::Point2F(center + (index - 1) * 12, (layout.next.top + layout.next.bottom) / 2), 3, 3),
-        index == welcome_tour_.PageIndex() ? brush_accent_dl_ : brush_card_border_);
 }
 
 void AppRenderer::DrawSpeedDialog(D2D1_SIZE_F rt_size) {
@@ -3935,8 +3737,7 @@ void AppRenderer::DrawTitlebar(D2D1_SIZE_F rt_size) {
 
     const TitlebarLayout layout = GetTitlebarLayout(rt_size.width);
 
-    // The same icon used by the Tauri build is embedded in this executable.
-    const D2D1_RECT_F logo_rect = D2D1::RectF(16.0f, 13.0f, 38.0f, 35.0f);
+    const D2D1_RECT_F logo_rect = D2D1::RectF(10.0f, 10.0f, 38.0f, 38.0f);
     if (titlebar_logo_bitmap_) {
         render_target_->DrawBitmap(
             titlebar_logo_bitmap_,
@@ -3946,34 +3747,32 @@ void AppRenderer::DrawTitlebar(D2D1_SIZE_F rt_size) {
         );
     }
 
-    D2D1_RECT_F title_rect = D2D1::RectF(52.0f, 10.0f, layout.feedback_left - 10.0f, 38.0f);
-    render_target_->DrawText(L"WATCHMAN", 8, format_titlebar_title_, title_rect, brush_text_primary_);
-
-    const D2D1_RECT_F feed_rect = D2D1::RectF(layout.feedback_left, 12.0f, layout.feedback_right, 36.0f);
-    const D2D1_ROUNDED_RECT feed_round = D2D1::RoundedRect(feed_rect, 12.0f, 12.0f);
-    ID2D1SolidColorBrush* feedback_text_brush = brush_text_primary_;
-    if (hovered_titlebar_btn_ == 0) {
-        render_target_->FillRoundedRectangle(feed_round, brush_text_primary_);
-        const D2D1_COLOR_F inverse = effective_theme_ == ThemeMode::Light
-            ? D2D1::ColorF(1.0f, 1.0f, 1.0f)
-            : D2D1::ColorF(0.0f, 0.0f, 0.0f);
-        render_target_->CreateSolidColorBrush(inverse, &feedback_text_brush);
-    }
-    render_target_->DrawRoundedRectangle(feed_round, brush_card_border_, 1.0f);
-    render_target_->DrawText(L"Feedback", 8, format_titlebar_button_, feed_rect, feedback_text_brush);
-    if (feedback_text_brush != brush_text_primary_) {
-        feedback_text_brush->Release();
-    }
-
+    render_target_->DrawText(L"WATCHMAN", 8, format_titlebar_title_,
+        D2D1::RectF(45, 10, 132, 38), brush_text_primary_);
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    DrawLicenseBadge(rt_size.width);
+#endif
+    brush_card_border_->SetOpacity(effective_theme_ == ThemeMode::Light ? .2f : 1.f);
+    render_target_->DrawLine(D2D1::Point2F(layout.minimize_left - 4.5f, 15),
+        D2D1::Point2F(layout.minimize_left - 4.5f, 33), brush_card_border_);
+    brush_card_border_->SetOpacity(1.f);
+    const auto feed_rect = D2D1::RectF(layout.feedback_left, 8, layout.feedback_right, 40);
+    const float fx = feed_rect.left + 9;
+    const bool feedback_hot = hovered_titlebar_btn_ == 0;
+    auto* feedback_ink = feedback_hot ? brush_active_text_ : brush_text_primary_;
+    if (feedback_hot) render_target_->FillRoundedRectangle(D2D1::RoundedRect(feed_rect, 16, 16), brush_text_primary_);
+    render_target_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(fx,17.5f,fx+14,28.5f),3,3),
+        feedback_ink,1.3f);
+    render_target_->DrawLine(D2D1::Point2F(fx+6,28.5f),D2D1::Point2F(fx+2.5f,32),feedback_ink,1.3f);
+    for (int i=0; i<3; ++i) render_target_->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(fx+3.5f+3.5f*i,23),.85f,.85f),feedback_ink);
+    const float action_center_y = (feed_rect.top + feed_rect.bottom) / 2.0f;
     const auto draw_action = [&](float left, int hover_index, VectorIcon icon) {
         const D2D1_RECT_F rect = D2D1::RectF(left, 8.0f, left + layout.action_size, 40.0f);
-        if (hovered_titlebar_btn_ == hover_index) {
-            render_target_->DrawRoundedRectangle(
-                D2D1::RoundedRect(rect, 16.0f, 16.0f),
-                brush_card_border_,
-                1.0f
-            );
-        }
+        const bool hot = hovered_titlebar_btn_ == hover_index;
+        const bool invert = hot && hover_index <= 3;
+        const auto button = D2D1::RoundedRect(rect, 16.f, 16.f);
+        if (hot) render_target_->FillRoundedRectangle(button, invert ? brush_text_primary_ : brush_hover_);
 
         const float center_x = left + layout.action_size / 2.0f;
         if (hover_index == 4) {
@@ -3987,12 +3786,14 @@ void AppRenderer::DrawTitlebar(D2D1_SIZE_F rt_size) {
             render_target_->DrawLine(D2D1::Point2F(center_x - 5.0f, 19.0f), D2D1::Point2F(center_x + 5.0f, 29.0f), brush_text_primary_, 1.2f);
             render_target_->DrawLine(D2D1::Point2F(center_x + 5.0f, 19.0f), D2D1::Point2F(center_x - 5.0f, 29.0f), brush_text_primary_, 1.2f);
         } else {
+            const float icon_half = icon == VectorIcon::Gear ? 8.0f : 7.0f;
             DrawVectorIcon(
                 render_target_,
                 icon,
-                D2D1::RectF(left + 9.0f, 17.0f, left + layout.action_size - 9.0f, 31.0f),
-                brush_text_primary_,
-                0.9f
+                D2D1::RectF(center_x - icon_half, action_center_y - icon_half,
+                    center_x + icon_half, action_center_y + icon_half),
+                invert ? brush_active_text_ : brush_text_primary_,
+                1.2f
             );
         }
     };
@@ -4009,23 +3810,9 @@ void AppRenderer::DrawTabbar(D2D1_SIZE_F rt_size) {
     D2D1_RECT_F bar_rect = D2D1::RectF(0.0f, bar_y, rt_size.width, bar_y + UIStyle::TABBAR_HEIGHT);
     render_target_->FillRectangle(bar_rect, brush_sidebar_bg_);
 
-    // Tauri uses a solid 1px #121212 border for both header dividers. Draw on
-    // half pixels so Direct2D produces one crisp physical pixel rather than a
-    // two-pixel gray antialiased rule.
-    render_target_->DrawLine(
-        D2D1::Point2F(0.0f, bar_y + 0.5f),
-        D2D1::Point2F(rt_size.width, bar_y + 0.5f),
-        brush_text_primary_,
-        1.0f
-    );
-    render_target_->DrawLine(
-        D2D1::Point2F(0.0f, bar_y + UIStyle::TABBAR_HEIGHT + 0.5f),
-        D2D1::Point2F(rt_size.width, bar_y + UIStyle::TABBAR_HEIGHT + 0.5f),
-        brush_text_primary_,
-        1.0f
-    );
-
-    const wchar_t* tab_names[] = { L"DASHBOARD", L"DATA", L"APPS", L"NETWORK", L"TOOLS" };
+    const float bottom = bar_y + UIStyle::TABBAR_HEIGHT;
+    render_target_->DrawLine(D2D1::Point2F(0, bottom + .5f),
+        D2D1::Point2F(rt_size.width, bottom + .5f), brush_card_border_);
     const TabbarLayout layout = GetTabbarLayout(rt_size.width);
 
     for (int i = 0; i < 5; ++i) {
@@ -4033,49 +3820,20 @@ void AppRenderer::DrawTabbar(D2D1_SIZE_F rt_size) {
         bool is_hovered = (hovered_tab_item_ == i);
         const float tab_left = layout.items[i].left;
         const float tab_width = layout.items[i].width;
-        D2D1_RECT_F tab_rect = D2D1::RectF(
-            tab_left,
-            bar_y + 6.0f,
-            tab_left + tab_width,
-            bar_y + UIStyle::TABBAR_HEIGHT - 6.0f
-        );
-
-        // The Tauri tab bar paints the selected tab itself. It is not a
-        // travelling indicator behind the bar, so each tab owns its fill.
-        if (is_selected) {
-            D2D1_ROUNDED_RECT active_round = D2D1::RoundedRect(tab_rect, 12.5f, 12.5f);
-            render_target_->FillRoundedRectangle(active_round, brush_text_primary_);
-        } else if (is_hovered) {
-            D2D1_ROUNDED_RECT h_round = D2D1::RoundedRect(tab_rect, 12.5f, 12.5f);
-            render_target_->FillRoundedRectangle(h_round, brush_hover_);
+        // Let the capsule settle with the page. Labels and click targets stay fixed.
+        const float inset = is_selected ? std::min(page_translation_y_ * .75f,
+            std::max(0.f, (tab_width - tab_label_widths_[i] - 30) * .5f)) : 0.f;
+        const auto rect = D2D1::RectF(tab_left + inset, bar_y + 3, tab_left + tab_width - inset, bottom - 5);
+        if (is_selected || is_hovered) {
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(rect, 14.5f, 14.5f),
+                is_selected ? brush_text_primary_ : brush_hover_);
         }
-
-        ID2D1SolidColorBrush* text_brush = brush_text_secondary_;
-        if (is_selected) {
-            D2D1_COLOR_F inv_col = (effective_theme_ == ThemeMode::Light) ? D2D1::ColorF(1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.0f, 0.0f, 0.0f);
-            render_target_->CreateSolidColorBrush(inv_col, &text_brush);
-        } else if (is_hovered) {
-            text_brush = brush_text_primary_;
-        }
-
-        const float item_scale = tab_width / MainContentLayout::tab_widths[i];
-        const float inset = 10.0f * item_scale;
-        const float icon_left = tab_left + inset;
-        const float tab_content_top = bar_y + 6.0f;
-        const float tab_content_bottom = bar_y + UIStyle::TABBAR_HEIGHT - 6.0f;
-        const float icon_top = (tab_content_top + tab_content_bottom - 14.0f) / 2.0f;
-        DrawTauriTabIcon(render_target_, i, icon_left, icon_top, text_brush);
-        render_target_->DrawText(
-            tab_names[i],
-            static_cast<UINT32>(wcslen(tab_names[i])),
-            format_tab_,
-            D2D1::RectF(icon_left + 18.0f * item_scale, tab_content_top, tab_left + tab_width - inset, tab_content_bottom),
-            text_brush
-        );
-
-        if (is_selected) {
-            text_brush->Release();
-        }
+        auto* ink = is_selected ? brush_active_text_ : is_hovered ? brush_text_primary_ : brush_text_secondary_;
+        const float center = (rect.top + rect.bottom) * .5f;
+        const float x = std::round(tab_left + (tab_width - tab_label_widths_[i] - 20) * .5f);
+        DrawTauriTabIcon(render_target_, i, x, center - 7.5f, ink);
+        render_target_->DrawText(MainContentLayout::tab_names[i], static_cast<UINT32>(wcslen(MainContentLayout::tab_names[i])), format_tab_,
+            D2D1::RectF(x + 20, rect.top, rect.right, rect.bottom), ink);
     }
 }
 
@@ -4093,6 +3851,18 @@ void AppRenderer::DrawStatusbar(D2D1_SIZE_F rt_size, const NetworkSnapshot& net_
         1.0f
     );
 
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    if (LicensePaused() && dash_snap.history_save_error.empty()) {
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+        const auto text = std::wstring(L"Monitoring paused  /  Saved history and export available");
+#else
+        const auto text = std::wstring(L"Live displays paused  /  Background recording continues");
+#endif
+        render_target_->DrawText(text.c_str(),static_cast<UINT32>(text.size()),format_status_,
+            D2D1::RectF(16,bar_y,rt_size.width-16,rt_size.height),brush_text_secondary_,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        return;
+    }
+#endif
     // Only transient startup/widget problems replace the ordinary footer.
     // Full status and numeric errors are available from the tray on demand.
     if (!runtime_status_.empty() && dash_snap.history_save_error.empty()) {
@@ -4119,8 +3889,8 @@ void AppRenderer::DrawStatusbar(D2D1_SIZE_F rt_size, const NetworkSnapshot& net_
     );
 
     const bool history_failed = !dash_snap.history_save_error.empty();
-        const std::wstring status_wstr = history_failed ? L"HISTORY UNSAVED"
-            : (is_connected ? L"CONNECTED" : L"DISCONNECTED");
+        const std::wstring status_wstr = history_failed ? L"History unsaved"
+            : (is_connected ? L"Connected" : L"Disconnected");
     const D2D1_RECT_F conn_rect = D2D1::RectF(32.0f, bar_y + 1.0f, 160.0f, rt_size.height - 1.0f);
     render_target_->DrawText(status_wstr.c_str(), static_cast<UINT32>(status_wstr.length()), format_status_, conn_rect, history_failed && effective_theme_ == ThemeMode::Dark ? brush_limit_warning_ : brush_text_primary_);
 
@@ -4133,7 +3903,7 @@ void AppRenderer::DrawStatusbar(D2D1_SIZE_F rt_size, const NetworkSnapshot& net_
     const int mins = static_cast<int>((uptime_sec % 3600) / 60);
 
     std::wstringstream ss;
-    ss << L"UPTIME: " << hours << L"H " << mins << L"M";
+    ss << L"Uptime  " << hours << L"h " << mins << L"m";
 
     const D2D1_RECT_F uptime_rect = D2D1::RectF(rt_size.width - 140.0f, bar_y + 1.0f, rt_size.width - 16.0f, rt_size.height - 1.0f);
     render_target_->DrawText(ss.str().c_str(), static_cast<UINT32>(ss.str().length()), format_status_mono_, uptime_rect, brush_text_primary_);
@@ -4199,7 +3969,7 @@ void AppRenderer::DrawDashboard(
         rt_size.width,
         dashboard_network_details_open_,
         dashboard_system_info_open_,
-        hide_hardware_gauges_
+        hide_hardware_gauges_, dash_snap.gpu.devices.size()
     );
     const float start_x = layout.start_x;
     const float content_w = layout.content_w;
@@ -4207,119 +3977,139 @@ void AppRenderer::DrawDashboard(
         return mouse_x_ >= rect.left && mouse_x_ <= rect.right &&
                mouse_y_ >= rect.top && mouse_y_ <= rect.bottom;
     };
-    // The Tauri dashboard leaves these surfaces open to the app gradient in
-    // light mode. Only their border is always visible; a fill appears on hover.
-    const auto draw_outline_surface = [&](const D2D1_RECT_F& rect, float radius, bool hover, bool open = false) {
-        const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(rect, radius, radius);
-        if (effective_theme_ != ThemeMode::Light) {
-            render_target_->FillRoundedRectangle(rounded, hover ? brush_hover_ : brush_card_bg_);
-        } else if (hover || open) {
-            render_target_->FillRoundedRectangle(rounded, brush_hover_);
-        }
-        render_target_->DrawRoundedRectangle(rounded, brush_card_border_, 1.0f);
-    };
-
-    const auto draw_speed_card = [&](float top, const wchar_t* label, const wchar_t* arrow, ID2D1SolidColorBrush* icon_brush, double speed_bps) {
-        const D2D1_RECT_F card = D2D1::RectF(start_x, top, start_x + content_w, top + layout.speed_h);
-        draw_outline_surface(card, layout.speed_h / 2.0f, is_hovered(card));
-        render_target_->DrawText(
-            arrow,
-            1,
-            format_speed_arrow_,
-            D2D1::RectF(start_x + 20.0f, top + 16.0f, start_x + 45.0f, top + 52.0f),
-            icon_brush
-        );
-        render_target_->DrawText(label, static_cast<UINT32>(wcslen(label)), format_body_bold_, D2D1::RectF(start_x + 54.0f, top + 23.0f, start_x + 220.0f, top + 48.0f), brush_text_primary_);
-
-        std::wstring value;
-        std::wstring unit;
-        if (WatchmanLiveReadings::NetworkReady(dash_snap)) FormatSpeedWithUnit(speed_bps / 8.0, value, unit);
-        else value = L"--";
-
-        float value_width = static_cast<float>(value.size()) * 25.0f;
-        IDWriteTextLayout* value_layout = nullptr;
-        if (SUCCEEDED(dwrite_factory_->CreateTextLayout(value.c_str(), static_cast<UINT32>(value.size()), format_large_speed_, 180.0f, 56.0f, &value_layout))) {
-            DWRITE_TEXT_METRICS metrics{};
-            value_layout->GetMetrics(&metrics);
-            value_width = metrics.width;
-            value_layout->Release();
-        }
-        // Reserve a stable unit column. The old text box was too narrow and
-        // let `KB/s` wrap onto a second line at idle speeds.
-        const float right_edge = start_x + content_w - 16.0f;
-        const float unit_width = 42.0f;
-        const float value_x = std::max(start_x + 220.0f, right_edge - unit_width - 6.0f - value_width);
-        render_target_->DrawText(value.c_str(), static_cast<UINT32>(value.size()), format_large_speed_, D2D1::RectF(value_x, top + 3.0f, value_x + value_width + 4.0f, top + layout.speed_h), brush_text_primary_);
-        render_target_->DrawText(unit.c_str(), static_cast<UINT32>(unit.size()), format_unit_speed_, D2D1::RectF(value_x + value_width + 6.0f, top + 25.0f, right_edge, top + 49.0f), brush_text_secondary_);
-    };
-
-    draw_speed_card(layout.start_y, L"DOWNLOAD", L"\u2193", brush_accent_dl_, dash_snap.download_speed_bps);
-    draw_speed_card(layout.start_y + layout.speed_h + layout.gap, L"UPLOAD", L"\u2191", brush_accent_ul_, dash_snap.upload_speed_bps);
-
-    const D2D1_RECT_F session_card = D2D1::RectF(start_x, layout.session_y, start_x + content_w, layout.session_y + layout.session_h);
-    DrawCard(session_card, is_hovered(session_card), CardSurface::Session);
-    render_target_->DrawText(L"CURRENT SESSION", 15, format_body_bold_, D2D1::RectF(start_x + 16.0f, layout.session_y + 14.0f, start_x + 260.0f, layout.session_y + 33.0f), brush_text_primary_);
-    constexpr wchar_t session_note[] = L"Since app opened or last reset";
-    render_target_->DrawText(session_note, static_cast<UINT32>(std::size(session_note) - 1), format_dashboard_note_, D2D1::RectF(start_x + 16.0f, layout.session_y + 32.0f, start_x + 260.0f, layout.session_y + 48.0f), brush_text_secondary_);
-
-    const float reset_w = 106.0f;
-    const D2D1_RECT_F reset_rect = D2D1::RectF(start_x + content_w - reset_w - 16.0f, layout.session_y + 13.0f, start_x + content_w - 16.0f, layout.session_y + 41.0f);
-    const D2D1_ROUNDED_RECT reset_round = D2D1::RoundedRect(reset_rect, 14.0f, 14.0f);
-    render_target_->FillRoundedRectangle(reset_round, is_hovered(reset_rect) ? brush_accent_dl_ : brush_text_primary_);
-    render_target_->DrawRoundedRectangle(reset_round, brush_card_border_, 1.0f);
-    render_target_->DrawText(L"RESET SESSION", 13, format_limit_button_, reset_rect, brush_active_text_);
-
-    const float stat_y = layout.session_y + 62.0f;
-    const float stat_w = (content_w - 32.0f) / 3.0f;
-    const auto draw_session_stat = [&](int index, const wchar_t* label, const std::wstring& value, ID2D1SolidColorBrush* value_brush) {
-        const float left = start_x + 16.0f + stat_w * static_cast<float>(index);
-        render_target_->DrawLine(D2D1::Point2F(left, stat_y), D2D1::Point2F(left + stat_w - 8.0f, stat_y), brush_chart_grid_, 1.0f);
-        render_target_->DrawText(label, static_cast<UINT32>(wcslen(label)), format_dashboard_label_, D2D1::RectF(left, stat_y + 10.0f, left + stat_w, stat_y + 25.0f), brush_text_secondary_);
-        render_target_->DrawText(value.c_str(), static_cast<UINT32>(value.size()), format_dashboard_value_, D2D1::RectF(left, stat_y + 27.0f, left + stat_w, stat_y + 55.0f), value_brush);
-    };
-    draw_session_stat(0, L"DOWNLOAD", FormatBytes(dash_snap.session_download_bytes), brush_text_primary_);
-    draw_session_stat(1, L"UPLOAD", FormatBytes(dash_snap.session_upload_bytes), brush_text_primary_);
-    draw_session_stat(2, L"TOTAL", FormatBytes(dash_snap.session_download_bytes + dash_snap.session_upload_bytes), brush_accent_dl_);
-
-    const D2D1_RECT_F snapshot_card = D2D1::RectF(start_x, layout.snapshot_y, start_x + content_w, layout.snapshot_y + layout.snapshot_h);
-    DrawCard(snapshot_card, is_hovered(snapshot_card), CardSurface::Snapshot);
-    render_target_->DrawText(L"USAGE SNAPSHOT", 14, format_body_bold_, D2D1::RectF(start_x + 16.0f, layout.snapshot_y + 15.0f, start_x + 250.0f, layout.snapshot_y + 34.0f), brush_text_primary_);
-
-    const float chip_w = DashboardUsageChipWidth(dashboard_usage_period_idx_);
-    const D2D1_RECT_F chip_rect = D2D1::RectF(start_x + content_w - chip_w - 16.0f, layout.snapshot_y + 14.0f, start_x + content_w - 16.0f, layout.snapshot_y + 42.0f);
-    const D2D1_ROUNDED_RECT chip_round = D2D1::RoundedRect(chip_rect, 14.0f, 14.0f);
-    render_target_->FillRoundedRectangle(chip_round, is_hovered(chip_rect) ? brush_hover_ : brush_picker_month_bg_);
-    render_target_->DrawRoundedRectangle(chip_round, brush_picker_month_border_, 1.0f);
-    const wchar_t* chip_label = DashboardUsagePeriodLabel(dashboard_usage_period_idx_);
-    render_target_->DrawText(chip_label, static_cast<UINT32>(wcslen(chip_label)), format_data_filter_, chip_rect, brush_text_primary_);
-
-    const DashboardUsageTotals usage = GetDashboardUsageTotals(dashboard_usage_period_idx_, hist_snap, dash_snap);
-    const float snapshot_stat_y = layout.snapshot_y + 58.0f;
-    const auto draw_snapshot_stat = [&](int index, const wchar_t* label, const std::wstring& value) {
-        const float left = start_x + 16.0f + stat_w * static_cast<float>(index);
-        render_target_->DrawText(label, static_cast<UINT32>(wcslen(label)), format_dashboard_label_, D2D1::RectF(left, snapshot_stat_y, left + stat_w, snapshot_stat_y + 16.0f), brush_text_secondary_);
-        render_target_->DrawText(value.c_str(), static_cast<UINT32>(value.size()), format_dashboard_value_, D2D1::RectF(left, snapshot_stat_y + 17.0f, left + stat_w, snapshot_stat_y + 47.0f), brush_text_primary_);
-    };
-    draw_snapshot_stat(0, L"TOTAL", FormatBytes(usage.download + usage.upload));
-    draw_snapshot_stat(1, L"\u2193 DOWNLOAD", FormatBytes(usage.download));
-    draw_snapshot_stat(2, L"\u2191 UPLOAD", FormatBytes(usage.upload));
-    const std::wstring snapshot_note = dash_snap.history_save_error.empty()
-        ? L"Saved history updates periodically" : L"History save failed; retrying";
-    render_target_->DrawText(snapshot_note.c_str(), static_cast<UINT32>(snapshot_note.size()), format_dashboard_note_,
-        D2D1::RectF(start_x + 16.0f, layout.snapshot_y + 111.0f, start_x + content_w - 16.0f, layout.snapshot_y + 131.0f), brush_text_secondary_);
-
-    const D2D1_RECT_F status_rect = D2D1::RectF(start_x, layout.status_y, start_x + content_w, layout.status_y + layout.status_h);
-    draw_outline_surface(status_rect, layout.status_h / 2.0f, is_hovered(status_rect));
-    render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(start_x + 39.0f, layout.status_y + 30.0f), 10.0f, 10.0f), brush_accent_sys_);
+    using namespace D2D1;
+    const bool dark = effective_theme_ == ThemeMode::Dark;
+    const bool ready = WatchmanLiveReadings::NetworkReady(dash_snap);
     const bool history_failed = !dash_snap.history_save_error.empty();
-    const std::wstring status_title = history_failed ? L"HISTORY SAVE FAILED" :
-        WatchmanLiveReadings::NetworkReady(dash_snap) ? L"MONITORING" : L"STARTING";
+    const auto draw_speed_card = [&](bool upload, ID2D1SolidColorBrush* accent, double bps) {
+        const float width = (content_w - 12) / 2;
+        const float left = start_x + (upload ? width + 12 : 0);
+        const float top = layout.start_y;
+        const auto card = RectF(left, top, left + width, top + layout.speed_h);
+        const auto outline = RoundedRect(card, 20, 20);
+        brush_card_bg_->SetOpacity(dark ? .96f : .68f);
+        render_target_->FillRoundedRectangle(outline, brush_card_bg_);
+        brush_card_bg_->SetOpacity(1);
+        render_target_->DrawRoundedRectangle(outline, brush_card_border_);
+
+        const float x = left + 30, y = top + 29, dir = upload ? -1.f : 1.f;
+        accent->SetOpacity(dark ? .16f : .11f);
+        render_target_->FillEllipse(Ellipse(Point2F(x,y), 14,14), accent);
+        accent->SetOpacity(1);
+        const auto tip = Point2F(x, y + dir * 6);
+        render_target_->DrawLine(Point2F(x, y - dir * 6), tip, accent, 2);
+        render_target_->DrawLine(Point2F(x - 5.5f,y), tip, accent, 2);
+        render_target_->DrawLine(Point2F(x + 5.5f,y), tip, accent, 2);
+        render_target_->DrawText(upload ? L"Upload" : L"Download", upload ? 6 : 8, format_speed_label_,
+            RectF(x + 23, y - 12, card.right - 12, y + 12), brush_text_primary_);
+
+        // Do not reshape text on hover, gauge animation or wheel paints.
+        const float available = width - 32;
+        const double rate = ready ? bps : -1;
+        auto& label = speed_labels_[upload ? 1 : 0];
+        if (!label.line || label.bps != rate || label.width != available || label.bits != use_bits_per_second_) {
+            label = {};
+            label.bps = rate;
+            label.width = available;
+            label.bits = use_bits_per_second_;
+            std::wstring value = L"--", unit;
+            if (ready) FormatSpeedWithUnit(bps / 8, value, unit);
+            const auto text = unit.empty() ? value : value + L" " + unit;
+            if (SUCCEEDED(dwrite_factory_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()),
+                    format_large_speed_, available, 52, &label.line))) {
+                // Mixed-size runs share one baseline. Reserve the full unit at narrow widths.
+                const auto numbers = static_cast<UINT32>(value.size());
+                if (!unit.empty()) {
+                    const DWRITE_TEXT_RANGE suffix{numbers, static_cast<UINT32>(text.size()) - numbers};
+                    label.line->SetFontSize(format_unit_speed_->GetFontSize(), suffix);
+                    label.line->SetDrawingEffect(brush_text_secondary_, suffix);
+                }
+                DWRITE_TEXT_METRICS metrics{};
+                if (SUCCEEDED(label.line->GetMetrics(&metrics)) && metrics.width > available && available > 50) {
+                    label.line->SetFontSize(format_large_speed_->GetFontSize() * (available - 50) / (metrics.width - 50),
+                        DWRITE_TEXT_RANGE{0, numbers});
+                }
+            }
+        }
+        if (label.line) render_target_->DrawTextLayout(Point2F(left + 16, top + 44), label.line.Get(), brush_text_primary_);
+    };
+    draw_speed_card(false, brush_accent_dl_, dash_snap.download_speed_bps);
+    draw_speed_card(true, brush_accent_ul_, dash_snap.upload_speed_bps);
+
+    const auto draw_totals = [&](bool session, uint64_t down, uint64_t up) {
+        const float top = session ? layout.session_y : layout.snapshot_y;
+        const float height = session ? layout.session_h : layout.snapshot_h;
+        const float right = start_x + content_w - 16, left = start_x + 16;
+        const auto card = RectF(start_x, top, start_x + content_w, top + height);
+        DrawCard(card, false, session ? CardSurface::Session : CardSurface::Snapshot);
+        const float button_width = session ? 106 : DashboardUsageChipWidth(dashboard_usage_period_idx_);
+        const float by = top + (session ? 13 : 14);
+        const auto button = RectF(right - button_width, by, right, by + 28);
+        const bool hot = is_hovered(button);
+        const auto round = RoundedRect(button, 14, 14);
+        render_target_->FillRoundedRectangle(round, hot ? brush_text_primary_ : brush_hover_);
+        render_target_->DrawRoundedRectangle(round, brush_card_border_);
+        auto* ink = hot ? brush_active_text_ : brush_text_primary_;
+        const auto* action = session ? L"Reset session" : DashboardUsagePeriodLabel(dashboard_usage_period_idx_);
+        render_target_->DrawText(action, static_cast<UINT32>(wcslen(action)), format_data_filter_,
+            RectF(button.left, by, right - (session ? 0 : 15), by + 28), ink);
+        if (!session) {
+            const float y = by + 14;
+            render_target_->DrawLine(Point2F(right - 17,y - 3),Point2F(right - 14,y),ink,1.4f);
+            render_target_->DrawLine(Point2F(right - 14,y),Point2F(right - 17,y + 3),ink,1.4f);
+        }
+        const auto* title = session ? L"Current session" : L"Usage snapshot";
+        const auto* note = session ? L"Since launch or last reset" :
+            history_failed ? L"Unable to save history. Retrying..." : L"Saved history updates periodically";
+        render_target_->DrawText(title, static_cast<UINT32>(wcslen(title)), format_body_bold_,
+            RectF(left, top + 12, button.left - 6, top + 32), brush_text_primary_);
+        render_target_->DrawText(note, static_cast<UINT32>(wcslen(note)), format_dashboard_note_,
+            RectF(left, top + 31, button.left - 6, top + 49), brush_text_secondary_);
+
+        const float row = top + (height - 132) / 2 + 59.5f;
+        brush_card_border_->SetOpacity(dark ? 1.f : .16f);
+        render_target_->DrawLine(Point2F(left, row), Point2F(right, row), brush_card_border_);
+        brush_card_border_->SetOpacity(1.f);
+        const float column = (right - left + 12) / 3;
+        const auto stat = [&](int i, const wchar_t* label, uint64_t bytes, ID2D1SolidColorBrush* dot) {
+            const float x = left + column * i;
+            if (dot) render_target_->FillEllipse(Ellipse(Point2F(x + 3, row + 21), 3, 3), dot);
+            render_target_->DrawText(label, static_cast<UINT32>(wcslen(label)), format_dashboard_note_,
+                RectF(x + (dot ? 12 : 0), row + 11, x + column, row + 31), brush_text_secondary_);
+            const auto text = FormatBytes(bytes);
+            auto* format = column < 148 && text.size() > 8 ? format_values_ : format_dashboard_value_;
+            if (format == format_values_) format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            render_target_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), format,
+                RectF(x, row + 29, x + column - 4, row + 59), brush_text_primary_);
+            if (format == format_values_) format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
+        stat(0, L"Download", down, brush_accent_dl_);
+        stat(1, L"Upload", up, brush_accent_ul_);
+        stat(2, L"Total", down + up, nullptr);
+    };
+    draw_totals(true, dash_snap.session_download_bytes, dash_snap.session_upload_bytes);
+    const auto usage = GetDashboardUsageTotals(dashboard_usage_period_idx_, hist_snap, dash_snap);
+    draw_totals(false, usage.download, usage.upload);
+
+    const auto status_rect = RectF(start_x, layout.status_y, start_x + content_w, layout.status_y + layout.status_h);
+    const auto status = RoundedRect(status_rect, 17, 17);
+    auto* indicator = history_failed ? brush_accent_ul_ : ready ? brush_accent_sys_ : brush_limit_warning_;
+    indicator->SetOpacity(dark ? .11f : .075f);
+    render_target_->FillRoundedRectangle(status, indicator);
+    const auto point = Point2F(start_x + 28, layout.status_y + 30);
+    indicator->SetOpacity(.16f);
+    render_target_->FillEllipse(Ellipse(point, 11,11), indicator);
+    indicator->SetOpacity(1);
+    render_target_->FillEllipse(Ellipse(point, 5,5), indicator);
+    const std::wstring status_title = history_failed ? L"History save failed" : ready ? L"Monitoring" : L"Starting";
     const std::wstring status_note = history_failed
-        ? L"Unsaved usage is in memory; keep Watchman open."
-        : WatchmanLiveReadings::NetworkReady(dash_snap) ? L"Traffic is measured on the selected adapter."
+        ? L"Unsaved usage is in memory. Keep Watchman open."
+        : ready ? L"Traffic is measured on the selected adapter."
         : L"Waiting for the first monitoring sample.";
-    render_target_->DrawText(status_title.c_str(), static_cast<UINT32>(status_title.size()), format_body_bold_, D2D1::RectF(start_x + 73.0f, layout.status_y + 12.0f, start_x + content_w - 18.0f, layout.status_y + 32.0f), history_failed && effective_theme_ == ThemeMode::Dark ? brush_limit_warning_ : brush_text_primary_);
-    render_target_->DrawText(status_note.c_str(), static_cast<UINT32>(status_note.size()), format_dashboard_note_, D2D1::RectF(start_x + 73.0f, layout.status_y + 33.0f, start_x + content_w - 18.0f, layout.status_y + 52.0f), brush_text_secondary_);
+    render_target_->DrawText(status_title.c_str(), static_cast<UINT32>(status_title.size()), format_body_bold_,
+        RectF(start_x + 51, layout.status_y + 10, status_rect.right - 12, layout.status_y + 31), brush_text_primary_);
+    render_target_->DrawText(status_note.c_str(), static_cast<UINT32>(status_note.size()), format_dashboard_note_,
+        RectF(start_x + 51, layout.status_y + 30, status_rect.right - 12, layout.status_y + 50), brush_text_secondary_);
 
     if (!hide_hardware_gauges_) {
     const float gauge_gap = 10.0f;
@@ -4333,23 +4123,24 @@ void AppRenderer::DrawDashboard(
                                      bool available = true) {
         const float left = start_x + static_cast<float>(index) * (gauge_w + gauge_gap);
         const D2D1_RECT_F card = D2D1::RectF(left, layout.gauges_y, left + gauge_w, layout.gauges_y + layout.gauges_h);
-        draw_outline_surface(card, 24.0f, is_hovered(card));
+        DrawCard(card, false);
+        if (is_hovered(card)) render_target_->FillRoundedRectangle(RoundedRect(card, 18, 18), brush_hover_);
         std::wstringstream value_stream;
         value_stream << std::fixed << std::setprecision(0) << std::clamp(display_value, 0.0f, 100.0f) << L"%";
         DrawRadialGauge(
-            D2D1::Point2F(left + gauge_w / 2.0f, layout.gauges_y + 45.0f),
-            28.0f,
+            D2D1::Point2F(left + gauge_w / 2.0f, layout.gauges_y + 53.0f),
+            34.0f,
             available ? animated_fill_value / 100.0f : 0.0f,
             fill_color,
             available ? value_stream.str() : L"--",
             label
         );
-        render_target_->DrawText(subtitle.c_str(), static_cast<UINT32>(subtitle.size()), format_data_label_, D2D1::RectF(left + 8.0f, layout.gauges_y + 104.0f, left + gauge_w - 8.0f, layout.gauges_y + 120.0f), brush_text_secondary_);
+        render_target_->DrawText(subtitle.c_str(), static_cast<UINT32>(subtitle.size()), format_data_label_, D2D1::RectF(left + 8.0f, layout.gauges_y + 119.0f, left + gauge_w - 8.0f, layout.gauges_y + 137.0f), brush_text_secondary_);
     };
 
     const auto sensor_now = GetTickCount64();
     const auto& cpu_temperature = dash_snap.temperatures.readings[static_cast<size_t>(WatchmanSensors::Kind::Cpu)];
-    const auto& gpu_temperature = dash_snap.temperatures.readings[static_cast<size_t>(WatchmanSensors::Kind::Gpu)];
+    const auto& gpu = dash_snap.gpu.Selected(monitored_gpu_id_);
     const auto compact_temperature = [&](const WatchmanSensors::Reading& reading) {
         return WatchmanSensors::Fresh(reading, sensor_now) ? WatchmanSensors::Format(reading, sensor_now) : L"--\u00B0C";
     };
@@ -4361,65 +4152,89 @@ void AppRenderer::DrawDashboard(
                << L" / "
                << static_cast<double>(dash_snap.ram_total_bytes) / (1024.0 * 1024.0 * 1024.0)
                << L" GB";
-    const std::wstring gpu_subtitle = compact_temperature(gpu_temperature) + L" \u00B7 " +
-        (!dash_snap.gpu_active_engine.empty() ? dash_snap.gpu_active_engine
-            : (!dash_snap.gpu_available ? L"Unavailable" : L"Idle"));
+    const std::wstring gpu_subtitle = compact_temperature(gpu.temperature) + L" \u00B7 " + gpu.active_engine;
     draw_gauge_card(0, dash_snap.cpu_usage_percent, anim_cpu_usage_, L"CPU", cpu_subtitle, palette_.AccentSystem,
         CpuReadingAvailable(dash_snap));
     draw_gauge_card(1, dash_snap.ram_usage_percent, anim_ram_usage_, L"RAM", WatchmanLiveReadings::MemoryReady(dash_snap, sensor_now) ? ram_stream.str() : L"Waiting for reading",
-        D2D1::ColorF(0.16f, 0.37f, 0.78f), WatchmanLiveReadings::MemoryReady(dash_snap, sensor_now));
-    draw_gauge_card(2, dash_snap.gpu_usage_percent, anim_gpu_usage_, L"GPU", gpu_subtitle, D2D1::ColorF(0.52f, 0.32f, 0.72f),
-        WatchmanLiveReadings::GpuReady(dash_snap));
+        palette_.AccentDownload, WatchmanLiveReadings::MemoryReady(dash_snap, sensor_now));
+    draw_gauge_card(2, gpu.percent_used, anim_gpu_usage_, L"GPU", gpu_subtitle, D2D1::ColorF(dark ? 0xC19AFB : 0x8954D9),
+        WatchmanLiveReadings::GpuReady(dash_snap, monitored_gpu_id_));
     }
 
-    const std::vector<std::pair<std::wstring, std::wstring>> network_rows = {
-        { L"INTERFACE", net_snap.is_connected ? TruncateDashboardText(net_snap.active_adapter_name) : L"No network found" },
-        { L"TYPE", net_snap.is_connected ? net_snap.active_adapter_type : L"N/A" },
-        { L"IP ADDRESS", net_snap.is_connected ? net_snap.local_ip : L"N/A" },
-        { L"SUBNET MASK", net_snap.is_connected ? net_snap.subnet_mask : L"N/A" },
-        { L"IPV6", net_snap.is_connected ? TruncateDashboardText(net_snap.ipv6_address) : L"N/A" },
-        { L"MAC ADDRESS", net_snap.is_connected ? net_snap.mac_address : L"N/A" },
-        { L"SPEED", net_snap.is_connected ? FormatDashboardLinkSpeed(net_snap.link_speed_bps) : L"N/A" },
-        { L"STATUS", net_snap.is_connected ? L"Up" : L"Disconnected" },
-        { L"DHCP", net_snap.is_connected ? (net_snap.dhcp_enabled ? L"Yes" : L"No") : L"N/A" },
-    };
-    std::wstringstream cpu_speed;
-    if (dash_snap.cpu_speed_ghz > 0.0f) {
-        cpu_speed << std::fixed << std::setprecision(2) << dash_snap.cpu_speed_ghz << L" GHz";
-    } else {
-        cpu_speed << L"N/A";
+    // Expensive strings (adapter details, temperatures and uptime) are only
+    // needed while the corresponding disclosure is expanded.
+    std::vector<std::pair<std::wstring, std::wstring>> network_rows, system_rows;
+    if (dashboard_network_details_open_) {
+        network_rows = {
+            { L"INTERFACE", net_snap.is_connected ? TruncateDashboardText(net_snap.active_adapter_name) : L"No network found" },
+            { L"TYPE", net_snap.is_connected ? net_snap.active_adapter_type : L"N/A" },
+            { L"IP ADDRESS", net_snap.is_connected ? net_snap.local_ip : L"N/A" },
+            { L"SUBNET MASK", net_snap.is_connected ? net_snap.subnet_mask : L"N/A" },
+            { L"IPV6", net_snap.is_connected ? TruncateDashboardText(net_snap.ipv6_address) : L"N/A" },
+            { L"MAC ADDRESS", net_snap.is_connected ? net_snap.mac_address : L"N/A" },
+            { L"SPEED", net_snap.is_connected ? FormatDashboardLinkSpeed(net_snap.link_speed_bps) : L"N/A" },
+            { L"STATUS", net_snap.is_connected ? L"Up" : L"Disconnected" },
+            { L"DHCP", net_snap.is_connected ? (net_snap.dhcp_enabled ? L"Yes" : L"No") : L"N/A" },
+        };
     }
-    const auto temperature_detail = [&](WatchmanSensors::Kind kind) {
-        const auto& reading = dash_snap.temperatures.readings[static_cast<size_t>(kind)];
-        const auto now = GetTickCount64();
-        if (!WatchmanSensors::Fresh(reading, now)) return std::wstring(L"Unavailable - see Settings > Warnings");
-        return WatchmanSensors::Format(reading, now, 1) + L" \u00B7 " + reading.sensor_name + L" \u00B7 " + reading.source;
+    const auto& selected_gpu = dash_snap.gpu.Selected(monitored_gpu_id_);
+    const auto gpu_summary = [&](const WatchmanGpu::Device& device) {
+        const auto percent = device.available ? std::to_wstring(static_cast<int>(std::round(device.percent_used))) + L"%" : L"--";
+        return percent + L" \u00B7 " + WatchmanSensors::Format(device.temperature, GetTickCount64()) +
+            L" \u00B7 " + device.active_engine;
     };
-    const std::vector<std::pair<std::wstring, std::wstring>> system_rows = {
-        { L"OS", TruncateDashboardText(dash_snap.os_name) },
-        { L"ARCHITECTURE", dash_snap.architecture },
-        { L"HOSTNAME", dash_snap.hostname },
-        { L"CPU", TruncateDashboardText(dash_snap.cpu_name) },
-        { L"CPU THREADS", dash_snap.cpu_core_count > 0 ? std::to_wstring(dash_snap.cpu_core_count) : L"N/A" },
-        { L"CPU SPEED", cpu_speed.str() },
-        { L"CPU TEMPERATURE (MAX)", temperature_detail(WatchmanSensors::Kind::Cpu) },
-        { L"GPU TEMPERATURE (MAX)", temperature_detail(WatchmanSensors::Kind::Gpu) },
-        { L"DISK TEMPERATURE (MAX)", temperature_detail(WatchmanSensors::Kind::Disk) },
-        { L"MAINBOARD TEMPERATURE", temperature_detail(WatchmanSensors::Kind::Mainboard) },
-        { L"SENSOR BACKEND", dash_snap.temperatures.scanning ? L"Checking sensors..."
-            : (dash_snap.temperatures.provider_connected ? L"LibreHardwareMonitor (local, read-only)"
-                : L"LHM offline; Windows GPU driver if supported") },
-        { L"UPTIME", FormatDashboardUptime(dash_snap.uptime_seconds) },
-    };
+    if (dashboard_system_info_open_) {
+        std::wstringstream cpu_speed;
+        if (dash_snap.cpu_speed_ghz > 0.0f) {
+            cpu_speed << std::fixed << std::setprecision(2) << dash_snap.cpu_speed_ghz << L" GHz";
+        } else {
+            cpu_speed << L"N/A";
+        }
+        const auto temperature_detail = [&](WatchmanSensors::Kind kind) {
+            const auto& reading = dash_snap.temperatures.readings[static_cast<size_t>(kind)];
+            const auto now = GetTickCount64();
+            if (!WatchmanSensors::Fresh(reading, now)) return std::wstring(L"Unavailable - see Settings > Alerts");
+            const auto& label = kind == WatchmanSensors::Kind::Gpu && !reading.hardware_name.empty()
+                ? reading.hardware_name : reading.sensor_name;
+            return WatchmanSensors::Format(reading, now, 1) + L" \u00B7 " + label + L" \u00B7 " + reading.source;
+        };
+        system_rows = {
+            { L"OS", TruncateDashboardText(dash_snap.os_name) },
+            { L"ARCHITECTURE", dash_snap.architecture },
+            { L"HOSTNAME", dash_snap.hostname },
+            { L"CPU", TruncateDashboardText(dash_snap.cpu_name) },
+            { L"CPU THREADS", dash_snap.cpu_core_count > 0 ? std::to_wstring(dash_snap.cpu_core_count) : L"N/A" },
+            { L"CPU SPEED", cpu_speed.str() },
+            { L"CPU TEMPERATURE (MAX)", temperature_detail(WatchmanSensors::Kind::Cpu) },
+            { L"GPU TEMPERATURE (MAX)", temperature_detail(WatchmanSensors::Kind::Gpu) },
+            { L"DISK TEMPERATURE (MAX)", temperature_detail(WatchmanSensors::Kind::Disk) },
+            { L"MAINBOARD TEMPERATURE", temperature_detail(WatchmanSensors::Kind::Mainboard) },
+            { L"SENSOR BACKEND", dash_snap.temperatures.scanning ? L"Checking sensors..."
+                : (dash_snap.temperatures.provider_connected ? L"LibreHardwareMonitor (local, read-only)"
+                    : L"LHM offline; Windows GPU driver if supported") },
+            { L"UPTIME", FormatDashboardUptime(dash_snap.uptime_seconds) },
+        };
+        auto pos = system_rows.begin() + 8; // Directly below GPU TEMPERATURE (MAX).
+        for (const auto& device : dash_snap.gpu.devices) {
+            const auto label = (&device == &selected_gpu ? L"MONITORED  \u00B7  " : L"GPU  \u00B7  ") + device.DisplayName();
+            auto value = gpu_summary(device);
+            if (!device.type.empty()) value += L" \u00B7 " + device.type;
+            pos = system_rows.insert(pos, {TruncateDashboardText(label, 54), value}) + 1;
+        }
+    }
 
     const auto draw_details_panel = [&](float top, bool open, const wchar_t* title, const std::vector<std::pair<std::wstring, std::wstring>>& rows) {
         const float height = 56.0f + (open ? static_cast<float>(rows.size()) * 51.0f + 10.0f : 0.0f);
         const D2D1_RECT_F panel = D2D1::RectF(start_x, top, start_x + content_w, top + height);
         const D2D1_RECT_F toggle = D2D1::RectF(start_x, top, start_x + content_w, top + 56.0f);
-        draw_outline_surface(panel, open ? UIStyle::CORNER_RADIUS_LARGE : 28.0f, is_hovered(toggle), open);
-        const wchar_t* arrow = open ? L"\u2193" : L"\u2192";
-        render_target_->DrawText(arrow, 1, format_body_bold_, D2D1::RectF(start_x + 19.0f, top + 19.0f, start_x + 40.0f, top + 40.0f), brush_text_primary_);
-        render_target_->DrawText(title, static_cast<UINT32>(wcslen(title)), format_body_bold_, D2D1::RectF(start_x + 48.0f, top + 18.0f, start_x + content_w - 20.0f, top + 40.0f), brush_text_primary_);
+        DrawCard(panel, false);
+        if (is_hovered(toggle)) render_target_->FillRoundedRectangle(RoundedRect(toggle,18,18), brush_hover_);
+        const float x = panel.right - 26, y = top + 28;
+        const float sign = open ? -1.f : 1.f;
+        render_target_->DrawLine(Point2F(x - 5, y - sign * 2), Point2F(x, y + sign * 3), brush_text_secondary_, 1.6f);
+        render_target_->DrawLine(Point2F(x, y + sign * 3), Point2F(x + 5, y - sign * 2), brush_text_secondary_, 1.6f);
+        render_target_->DrawText(title, static_cast<UINT32>(wcslen(title)), format_body_bold_,
+            RectF(start_x + 18, top + 20, x - 16, top + 40), brush_text_primary_);
 
         if (!open) {
             return;
@@ -4439,51 +4254,58 @@ void AppRenderer::DrawDashboard(
         }
     };
 
-    draw_details_panel(layout.network_y, dashboard_network_details_open_, L"NETWORK DETAILS", network_rows);
-    draw_details_panel(layout.system_y, dashboard_system_info_open_, L"SYSTEM INFORMATION", system_rows);
+    draw_details_panel(layout.network_y, dashboard_network_details_open_, L"Network details", network_rows);
+    draw_details_panel(layout.system_y, dashboard_system_info_open_, L"System information", system_rows);
     ReportContentBottom(layout.bottom);
+
+    if (!hide_hardware_gauges_ && !selected_gpu.name.empty()) {
+        const float right = start_x + content_w;
+        const float left = right - (content_w - 20.f) / 3.f;
+        const float viewport_top = ContentViewportTop() + ContentDrawOffset();
+        const float viewport_bottom = ContentViewportBottom() + ContentDrawOffset();
+        if (mouse_y_ >= viewport_top && mouse_y_ < viewport_bottom &&
+            is_hovered(D2D1::RectF(left, layout.gauges_y, right, layout.gauges_y + layout.gauges_h))) {
+            // Keep every gauge visible, even when scrolled near the top.
+            const float preferred = layout.gauges_y - 98.f;
+            const float top = preferred >= viewport_top + 4.f ? preferred :
+                std::min(layout.gauges_y + layout.gauges_h + 10.f, viewport_bottom - 92.f);
+            const float x = std::max(start_x, right - 292.f);
+            const auto box = D2D1::RoundedRect(D2D1::RectF(x, top, right, top + 88.f), 12.f, 12.f);
+            render_target_->FillRoundedRectangle(box, brush_text_primary_);
+            render_target_->DrawRoundedRectangle(box, brush_tooltip_border_, 1.f);
+            std::wstring mode = monitored_gpu_id_.empty() ? L"Automatic" :
+                (dash_snap.gpu.Find(monitored_gpu_id_) ? L"Manual" : L"Saved GPU unavailable - using Auto");
+            if (!selected_gpu.type.empty()) mode = selected_gpu.type + L" \u00B7 " + mode;
+            const std::wstring rows[] = {selected_gpu.DisplayName(), mode, gpu_summary(selected_gpu)};
+            for (int i = 0; i < 3; ++i) {
+                const float y = top + 11.f + 23.f * i;
+                render_target_->DrawText(rows[i].c_str(), static_cast<UINT32>(rows[i].size()),
+                    i == 0 ? format_tooltip_title_ : format_tooltip_body_,
+                    D2D1::RectF(x + 12.f, y, right - 12.f, y + 20.f), brush_active_text_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+    }
 }
 
 void AppRenderer::DrawRadialGauge(D2D1_POINT_2F center, float radius, float percentage, D2D1_COLOR_F color, const std::wstring& value_str, const std::wstring& label_str) {
     percentage = std::clamp(percentage, 0.0f, 1.0f);
     const D2D1_ELLIPSE ellipse = D2D1::Ellipse(center, radius, radius);
 
-    // Tauri fills the lower part of each gauge instead of drawing an arc.
-    // Clip a simple rectangle to the circle so the native version carries the
-    // same quiet, physical-meter feeling.
-    ID2D1EllipseGeometry* ellipse_geometry = nullptr;
-    ID2D1Layer* fill_layer = nullptr;
-    if (SUCCEEDED(d2d_factory_->CreateEllipseGeometry(ellipse, &ellipse_geometry)) &&
-        SUCCEEDED(render_target_->CreateLayer(nullptr, &fill_layer))) {
-        D2D1_COLOR_F fill_color = color;
-        fill_color.a = effective_theme_ == ThemeMode::Light ? 0.18f : 0.35f;
-        ID2D1SolidColorBrush* fill_brush = nullptr;
-        if (SUCCEEDED(render_target_->CreateSolidColorBrush(fill_color, &fill_brush))) {
-            const D2D1_LAYER_PARAMETERS layer_parameters = D2D1::LayerParameters(
-                D2D1::InfiniteRect(),
-                ellipse_geometry,
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                D2D1::Matrix3x2F::Identity(),
-                1.0f,
-                nullptr,
-                D2D1_LAYER_OPTIONS_NONE
-            );
-            render_target_->PushLayer(layer_parameters, fill_layer);
-            const float fill_top = center.y + radius - (radius * 2.0f * percentage);
-            render_target_->FillRectangle(D2D1::RectF(center.x - radius, fill_top, center.x + radius, center.y + radius), fill_brush);
-            render_target_->PopLayer();
-            fill_brush->Release();
-        }
+    // Clip the filled disk at the current level. No offscreen layer or arc
+    // allocation is needed, and the numeric value remains the live reading.
+    if (percentage > 0) {
+        const float waterline = center.y + radius - 2 * radius * percentage;
+        const auto saved = brush_accent_sys_->GetColor();
+        color.a = effective_theme_ == ThemeMode::Light ? .20f : .34f;
+        brush_accent_sys_->SetColor(color);
+        render_target_->PushAxisAlignedClip(D2D1::RectF(center.x - radius - 1, waterline,
+            center.x + radius + 1, center.y + radius + 1), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        render_target_->FillEllipse(ellipse, brush_accent_sys_);
+        render_target_->PopAxisAlignedClip();
+        brush_accent_sys_->SetColor(saved);
     }
-    if (fill_layer != nullptr) {
-        fill_layer->Release();
-    }
-    if (ellipse_geometry != nullptr) {
-        ellipse_geometry->Release();
-    }
-
-    render_target_->DrawEllipse(ellipse, brush_card_border_, 1.5f);
-    render_target_->DrawText(value_str.c_str(), static_cast<UINT32>(value_str.length()), format_values_, D2D1::RectF(center.x - 36.0f, center.y - 11.0f, center.x + 36.0f, center.y + 14.0f), brush_text_primary_);
+    render_target_->DrawEllipse(ellipse, brush_text_primary_, 1.35f);
+    render_target_->DrawText(value_str.c_str(), static_cast<UINT32>(value_str.length()), format_values_, D2D1::RectF(center.x - 36.0f, center.y - 13.0f, center.x + 36.0f, center.y + 13.0f), brush_text_primary_);
 
     render_target_->DrawText(
         label_str.c_str(),
@@ -4495,6 +4317,7 @@ void AppRenderer::DrawRadialGauge(D2D1_POINT_2F center, float radius, float perc
 }
 
 void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hist_snap) {
+    data_picker_years_ = hist_snap.available_years;
     const DataTabLayout layout = GetDataTabLayout(
         rt_size.width,
         rt_size.height
@@ -4643,10 +4466,10 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
     const float period_y = layout.usage_filter_y;
     const D2D1_RECT_F period_rect = D2D1::RectF(start_x, period_y, start_x + content_w, period_y + 36.0f);
     const D2D1_ROUNDED_RECT period_round = D2D1::RoundedRect(period_rect, 18.0f, 18.0f);
-    render_target_->FillRoundedRectangle(period_round, brush_sidebar_bg_);
+    render_target_->FillRoundedRectangle(period_round, brush_card_bg_);
     render_target_->DrawRoundedRectangle(period_round, brush_card_border_, 1.0f);
 
-    const wchar_t* usage_periods[] = { L"DAILY", L"WEEKLY", L"MONTHLY" };
+    const wchar_t* usage_periods[] = { L"Daily", L"Weekly", L"Monthly" };
     const float usage_period_width = content_w / 3.0f;
     for (int i = 0; i < 3; ++i) {
         const D2D1_RECT_F segment = D2D1::RectF(
@@ -4693,9 +4516,9 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
             brush_text_primary_
         );
     };
-    draw_usage_card(0, L"TOTAL USAGE", usage_total);
-    draw_usage_card(1, L"\u2193 DOWNLOAD", usage_download);
-    draw_usage_card(2, L"\u2191 UPLOAD", usage_upload);
+    draw_usage_card(0, L"Total usage", usage_total);
+    draw_usage_card(1, L"\u2193 Download", usage_download);
+    draw_usage_card(2, L"\u2191 Upload", usage_upload);
 
     // The history selector is deliberately independent of the usage period above.
     draw_data_surface(D2D1::RectF(start_x, layout.outer_y, start_x + content_w, layout.outer_bottom), 24.0f);
@@ -4706,7 +4529,12 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
     const auto draw_history_card = [&](int column, const wchar_t* label, uint64_t value) {
         const float left = history_x + column * (history_card_width + 6.0f);
         const D2D1_RECT_F card = D2D1::RectF(left, cards_y, left + history_card_width, cards_y + layout.summary_h);
-        draw_data_surface(card, 16.0f);
+        if (column > 0) {
+            brush_card_border_->SetOpacity(effective_theme_ == ThemeMode::Light ? .18f : 1.f);
+            render_target_->DrawLine(D2D1::Point2F(card.left - 3, cards_y + 10),
+                D2D1::Point2F(card.left - 3, card.bottom - 10), brush_card_border_);
+            brush_card_border_->SetOpacity(1.f);
+        }
         render_target_->DrawText(
             label,
             static_cast<UINT32>(wcslen(label)),
@@ -4723,19 +4551,19 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
             brush_text_primary_
         );
     };
-    draw_history_card(0, L"TOTAL TRAFFIC", selected_total);
-    draw_history_card(1, L"\u2193 DOWNLOAD", selected_dl);
-    draw_history_card(2, L"\u2191 UPLOAD", selected_ul);
+    draw_history_card(0, L"Total traffic", selected_total);
+    draw_history_card(1, L"\u2193 Download", selected_dl);
+    draw_history_card(2, L"\u2191 Upload", selected_ul);
 
     // Time period toggle segmented control (TODAY | LAST 7 DAYS | MONTHLY | YEARLY)
     float time_y = layout.filter_y;
     float time_w = history_w;
     D2D1_RECT_F time_rect = D2D1::RectF(history_x, time_y, history_x + time_w, time_y + 40.0f);
     D2D1_ROUNDED_RECT time_round = D2D1::RoundedRect(time_rect, 20.0f, 20.0f);
-    render_target_->FillRoundedRectangle(time_round, brush_sidebar_bg_);
+    render_target_->FillRoundedRectangle(time_round, brush_hover_);
     render_target_->DrawRoundedRectangle(time_round, brush_card_border_, 1.0f);
 
-    const wchar_t* time_options[] = { L"TODAY", L"LAST 7 DAYS", L"MONTHLY", L"YEARLY" };
+    const wchar_t* time_options[] = { L"Today", L"Last 7 days", L"Monthly", L"Yearly" };
     float t_w = time_w / 4.0f;
     for (int i = 0; i < 4; ++i) {
         D2D1_RECT_F p_rect = D2D1::RectF(history_x + (i * t_w) + 4.0f, time_y + 4.0f, history_x + ((i + 1) * t_w) - 4.0f, time_y + 36.0f);
@@ -4756,18 +4584,11 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
 
     // The date picker is an explicit trigger for monthly and yearly views only.
     if (data_range_idx_ >= 2) {
-        const float trigger_width = 132.0f;
-        const float range_x = history_x + (history_w - trigger_width) / 2.0f;
-        const D2D1_RECT_F range_rect = D2D1::RectF(
-            range_x,
-            layout.range_y,
-            range_x + trigger_width,
-            layout.range_y + 38.0f
-        );
-        const bool trigger_hovered = mouse_x_ >= range_rect.left && mouse_x_ <= range_rect.right &&
-                                     mouse_y_ >= range_rect.top && mouse_y_ <= range_rect.bottom;
-        const D2D1_ROUNDED_RECT range_round = D2D1::RoundedRect(range_rect, 16.0f, 16.0f);
-        render_target_->FillRoundedRectangle(range_round, trigger_hovered ? brush_hover_ : brush_sidebar_bg_);
+        const auto range_rect = GetDataPeriodButton(layout, data_range_idx_ == 2);
+        const bool trigger_hovered = IsPointInside(range_rect, mouse_x_, mouse_y_);
+        const auto range_round = D2D1::RoundedRect(range_rect, 19.0f, 19.0f);
+        render_target_->FillRoundedRectangle(range_round,
+            trigger_hovered || data_picker_open_ ? brush_hover_ : brush_sidebar_bg_);
         render_target_->DrawRoundedRectangle(range_round, brush_card_border_, 1.0f);
 
         const std::wstring range_label = data_range_idx_ == 2
@@ -4776,15 +4597,18 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
         DrawVectorIcon(
             render_target_,
             VectorIcon::Calendar,
-            D2D1::RectF(range_x + 13.0f, layout.range_y + 9.0f, range_x + 29.0f, layout.range_y + 25.0f),
+            D2D1::RectF(range_rect.left + 12, range_rect.top + 10, range_rect.left + 30, range_rect.bottom - 10),
             brush_text_primary_,
             1.1f
         );
+        DrawVectorIcon(render_target_, VectorIcon::ChevronDown,
+            D2D1::RectF(range_rect.right - 28, range_rect.top + 11, range_rect.right - 12, range_rect.bottom - 11),
+            brush_text_secondary_, 1.2f);
         render_target_->DrawText(
             range_label.c_str(),
             static_cast<UINT32>(range_label.length()),
             format_data_range_,
-            D2D1::RectF(range_x + 31.0f, layout.range_y + 2.0f, range_x + trigger_width - 7.0f, layout.range_y + 36.0f),
+            D2D1::RectF(range_rect.left + 32, range_rect.top, range_rect.right - 32, range_rect.bottom),
             brush_text_primary_
         );
     } else {
@@ -5021,7 +4845,7 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
     );
     draw_data_surface(comparison_card, 16.0f);
     render_target_->DrawText(
-        L"VS PREVIOUS PERIOD",
+        L"Vs previous period",
         18,
         format_comparison_label_,
         D2D1::RectF(start_x + 16.0f, comparison_y + 12.0f, start_x + content_w - 16.0f, comparison_y + 26.0f),
@@ -5072,7 +4896,7 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
     const D2D1_RECT_F limit_card = D2D1::RectF(start_x, limit_y, start_x + content_w, limit_y + layout.limit_h);
     draw_data_surface(limit_card, 24.0f);
     render_target_->DrawText(
-        L"DATA LIMIT",
+        L"Data limit",
         10,
         format_picker_title_,
         D2D1::RectF(start_x + 16.0f, limit_y + 16.0f, start_x + 180.0f, limit_y + 31.0f),
@@ -5096,8 +4920,11 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
     }
 
     data_limit_animating_ = std::abs(limit_target_progress - data_limit_progress_) >= 0.001f;
-    const bool show_limit_usage = data_limit_bytes_ > 0 && limit_percentage > 0.0;
-    const std::wstring limit_status = show_limit_usage
+    // Never route typing or Enter to a hidden data-limit field.
+    if (limit_editor_.active && layout.LimitField().top - ContentDrawOffset() >= ContentViewportBottom())
+        limit_editor_ = {};
+    const auto& edit = limit_editor_;
+    const std::wstring limit_status = edit.error ? std::wstring(edit.error) : data_limit_bytes_ > 0
         ? FormatBytes(limit_remaining) + L" remaining"
         : L"No limit set";
     render_target_->DrawText(
@@ -5105,7 +4932,7 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
         static_cast<UINT32>(limit_status.length()),
         format_limit_status_,
         D2D1::RectF(start_x + content_w - 190.0f, limit_y + 14.0f, start_x + content_w - 16.0f, limit_y + 32.0f),
-        brush_data_muted_
+        edit.error ? brush_limit_danger_ : brush_data_muted_
     );
 
     const float progress_x = start_x + 16.0f;
@@ -5142,69 +4969,42 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
         brush_text_primary_
     );
 
-    const float limit_input_left = start_x + 16.0f;
-    const float limit_input_top = limit_y + 66.0f;
-    const float limit_button_width = 82.0f;
-    const float limit_button_height = 28.0f;
-    const float limit_button_left = start_x + content_w - 16.0f - limit_button_width;
-    const float limit_button_top = limit_input_top + 1.0f;
-    const float limit_input_right = limit_button_left - 8.0f;
-    const float limit_input_height = 30.0f;
-    const D2D1_RECT_F limit_input = D2D1::RectF(
-        limit_input_left,
-        limit_input_top,
-        limit_input_right,
-        limit_input_top + limit_input_height
-    );
-    const D2D1_ROUNDED_RECT limit_input_round = D2D1::RoundedRect(limit_input, 8.0f, 8.0f);
-    render_target_->FillRoundedRectangle(limit_input_round, brush_sidebar_bg_);
-    render_target_->DrawRoundedRectangle(limit_input_round, brush_card_border_, 1.0f);
-    if (!data_limit_edit_ || !IsWindowVisible(data_limit_edit_)) {
-        std::wstring limit_value = L"Limit in GB";
-        if (data_limit_bytes_ > 0) {
-            const double gib = static_cast<double>(data_limit_bytes_) / (1024.0 * 1024.0 * 1024.0);
-            std::wstringstream value_stream;
-            value_stream << std::fixed << std::setprecision(data_limit_bytes_ % (1024ULL * 1024ULL * 1024ULL) == 0 ? 0 : 2) << gib << L" GB";
-            limit_value = value_stream.str();
-        }
-        render_target_->DrawText(
-            limit_value.c_str(),
-            static_cast<UINT32>(limit_value.length()),
-            format_limit_input_,
-            D2D1::RectF(limit_input.left + 10.0f, limit_input.top + 2.0f, limit_input.right - 10.0f, limit_input.bottom - 2.0f),
-            data_limit_bytes_ > 0 ? brush_text_primary_ : brush_text_secondary_
-        );
-    } else {
-        SetWindowPos(
-            data_limit_edit_,
-            HWND_TOP,
-            static_cast<int>(limit_input_left + 4.0f),
-            static_cast<int>(limit_input_top + 3.0f - CurrentContentScroll()),
-            static_cast<int>(limit_input_right - limit_input_left - 8.0f),
-            static_cast<int>(limit_input_height - 6.0f),
-            SWP_NOACTIVATE
-        );
+    const auto input = layout.LimitField();
+    const auto button = layout.LimitButton();
+    const auto box = D2D1::RoundedRect(input, 10.f, 10.f);
+    render_target_->DrawRoundedRectangle(box, edit.error ? brush_limit_danger_ :
+        edit.active ? brush_limit_normal_ : brush_card_border_, edit.active ? 1.6f : 1.f);
+    const float tx = input.left + 12.f;
+    const auto value = edit.active ? edit.text : data_limit_bytes_ ? LimitInGiB(data_limit_bytes_) : L"";
+    const bool placeholder = value.empty();
+    const auto text = placeholder ? std::wstring(edit.active ? L"0 removes the limit" : L"Monthly limit") : value;
+    if (edit.active && edit.selected && !placeholder) {
+        const auto selection = D2D1::RectF(tx - 2, input.top + 6, tx + 7.2f * value.size() + 2, input.bottom - 6);
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(selection,3.f,3.f), brush_action_bg_);
     }
-
-    const D2D1_ROUNDED_RECT limit_button = D2D1::RoundedRect(
-        D2D1::RectF(limit_button_left, limit_button_top, limit_button_left + limit_button_width, limit_button_top + limit_button_height),
-        14.0f,
-        14.0f
-    );
-    render_target_->FillRoundedRectangle(limit_button, brush_action_bg_);
-    render_target_->DrawText(
-        L"SET LIMIT",
-        9,
-        format_limit_button_,
-        D2D1::RectF(limit_button_left, limit_button_top, limit_button_left + limit_button_width, limit_button_top + limit_button_height),
-        brush_tooltip_text_
-    );
+    render_target_->DrawText(text.data(), static_cast<UINT32>(text.size()), format_limit_input_,
+        D2D1::RectF(tx, input.top, input.right - 42.f, input.bottom),
+        placeholder ? brush_text_secondary_ : edit.active && edit.selected ? brush_tooltip_text_ : brush_text_primary_);
+    if (edit.active && (!edit.selected || placeholder)) {
+        const float caret = std::floor(tx + 7.2f * edit.caret) - .5f;
+        render_target_->DrawLine(D2D1::Point2F(caret,input.top+9.f),D2D1::Point2F(caret,input.bottom-9.f),brush_text_primary_);
+    }
+    render_target_->DrawText(L"GiB", 3, format_limit_status_,
+        D2D1::RectF(input.right - 42.f,input.top,input.right-12.f,input.bottom),brush_data_muted_);
+    const auto round_button = D2D1::RoundedRect(button,17.f,17.f);
+    render_target_->FillRoundedRectangle(round_button, brush_action_bg_);
+    if (IsPointInside(button,mouse_x_,mouse_y_)) render_target_->FillRoundedRectangle(round_button,brush_hover_);
+    const wchar_t* label = edit.active ? L"Save limit" : data_limit_bytes_ ? L"Edit limit" : L"Set limit";
+    render_target_->DrawText(label,static_cast<UINT32>(wcslen(label)),format_welcome_button_,button,brush_tooltip_text_);
     const bool draw_data_picker =
         (data_picker_open_ || data_picker_visibility_ > 0.001f) &&
         (data_range_idx_ == 2 || data_range_idx_ == 3);
     if (draw_data_picker) {
         const bool monthly_picker = data_range_idx_ == 2;
-        const D2D1_RECT_F picker = GetDataPickerRect(layout, monthly_picker, hist_snap.available_years.size());
+        const float offset = ContentDrawOffset();
+        const auto picker = GetDataPickerRect(layout, monthly_picker, data_picker_years_.size(),
+            ContentViewportTop() + offset, ContentViewportBottom() + offset);
+        const auto navigation = GetDataPickerNavigation(picker);
         const float picker_visibility = std::clamp(data_picker_visibility_, 0.0f, 1.0f);
         const bool animate_picker = picker_visibility < 0.999f;
         D2D1_MATRIX_3X2_F picker_base_transform{};
@@ -5237,21 +5037,8 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
                 (1.0f - picker_visibility) * 12.0f;
             render_target_->SetTransform(picker_transform);
         }
-        const float nav_top = picker.top + 14.0f;
-        const D2D1_RECT_F previous_rect = D2D1::RectF(
-            picker.left + 118.0f,
-            nav_top,
-            picker.left + 146.0f,
-            nav_top + 28.0f
-        );
-        const D2D1_RECT_F next_rect = D2D1::RectF(
-            picker.right - 42.0f,
-            nav_top,
-            picker.right - 14.0f,
-            nav_top + 28.0f
-        );
         const float header_copy_left = picker.left + 14.0f;
-        const float header_copy_right = previous_rect.left - 12.0f;
+        const float header_copy_right = picker.right - 14.0f;
 
         const D2D1_ROUNDED_RECT picker_shadow = D2D1::RoundedRect(
             D2D1::RectF(picker.left + 1.0f, picker.top + 4.0f, picker.right + 1.0f, picker.bottom + 5.0f),
@@ -5263,22 +5050,20 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
         render_target_->FillRoundedRectangle(picker_round, brush_popup_bg_);
         render_target_->DrawRoundedRectangle(picker_round, brush_card_border_, 1.0f);
 
-        const std::wstring picker_title = monthly_picker ? L"CHOOSE MONTH" : L"CHOOSE YEAR";
-        const std::wstring picker_subtitle = monthly_picker
-            ? L"Monthly view shows daily totals"
-            : L"Yearly view shows Jan-Dec totals";
+        const std::wstring picker_title = monthly_picker ? L"Choose month" : L"Choose year";
+        const std::wstring picker_subtitle = monthly_picker ? L"Daily totals by month" : L"Monthly totals by year";
         render_target_->DrawText(
             picker_title.c_str(),
             static_cast<UINT32>(picker_title.length()),
             format_picker_title_,
-            D2D1::RectF(header_copy_left, picker.top + 14.0f, header_copy_right, picker.top + 45.0f),
+            D2D1::RectF(header_copy_left, picker.top + 15.0f, header_copy_right, picker.top + 37.0f),
             brush_text_primary_
         );
         render_target_->DrawText(
             picker_subtitle.c_str(),
             static_cast<UINT32>(picker_subtitle.length()),
             format_picker_subtitle_,
-            D2D1::RectF(header_copy_left, picker.top + 48.0f, header_copy_right, picker.top + 94.0f),
+            D2D1::RectF(header_copy_left, picker.top + 40.0f, header_copy_right, picker.top + 62.0f),
             brush_text_secondary_
         );
 
@@ -5288,7 +5073,7 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
                 empty_picker_text.c_str(),
                 static_cast<UINT32>(empty_picker_text.length()),
                 format_picker_subtitle_,
-                D2D1::RectF(picker.left + 14.0f, picker.top + 112.0f, picker.right - 14.0f, picker.top + 144.0f),
+                D2D1::RectF(header_copy_left, picker.top + 74.0f, header_copy_right, picker.bottom - 14.0f),
                 brush_text_secondary_
             );
         } else {
@@ -5301,13 +5086,14 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
                                                 bool enabled,
                                                 bool month_style) {
                 const D2D1_ROUNDED_RECT button = D2D1::RoundedRect(rect, radius, radius);
+                const bool hot = data_picker_open_ && enabled && IsPointInside(rect, mouse_x_, mouse_y_);
                 if (selected) {
                     render_target_->FillRoundedRectangle(button, brush_text_primary_);
                 } else if (month_style) {
-                    render_target_->FillRoundedRectangle(button, brush_picker_month_bg_);
+                    render_target_->FillRoundedRectangle(button, hot ? brush_hover_ : brush_picker_month_bg_);
                     render_target_->DrawRoundedRectangle(button, brush_picker_month_border_, 1.0f);
                 } else if (enabled) {
-                    render_target_->FillRoundedRectangle(button, brush_sidebar_bg_);
+                    render_target_->FillRoundedRectangle(button, hot ? brush_hover_ : brush_sidebar_bg_);
                     render_target_->DrawRoundedRectangle(button, brush_card_border_, 1.0f);
                 } else {
                     render_target_->FillRoundedRectangle(button, brush_popup_bg_);
@@ -5322,7 +5108,7 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
 
             if (monthly_picker) {
                 render_target_->DrawText(
-                    L"MONTHS",
+                    L"Months",
                     6,
                     format_picker_section_,
                     D2D1::RectF(picker.left + 14.0f, picker.top + 106.0f, picker.right - 14.0f, picker.top + 120.0f),
@@ -5335,16 +5121,16 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
                     static_cast<int>(hist_snap.available_years.size()) - 1
                 );
                 const int picker_year = hist_snap.available_years[year_index];
-                draw_picker_button(previous_rect, L"\x2039", 1, format_picker_nav_, 14.0f, false, year_index > 0, false);
-                draw_picker_button(next_rect, L"\x203A", 1, format_picker_nav_, 14.0f, false,
+                draw_picker_button(navigation.previous, L"\x2039", 1, format_picker_nav_, 14.0f, false,
                     year_index + 1 < static_cast<int>(hist_snap.available_years.size()), false);
+                draw_picker_button(navigation.next, L"\x203A", 1, format_picker_nav_, 14.0f, false, year_index > 0, false);
 
                 const std::wstring year_label = std::to_wstring(picker_year);
                 render_target_->DrawText(
                     year_label.c_str(),
                     static_cast<UINT32>(year_label.length()),
                     format_picker_range_,
-                    D2D1::RectF(picker.left + 154.0f, nav_top, next_rect.left - 8.0f, nav_top + 28.0f),
+                    navigation.label,
                     brush_text_primary_
                 );
 
@@ -5369,7 +5155,7 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
                         3,
                         format_picker_month_,
                         17.0f,
-                        month == data_history_month_,
+                        picker_year == data_history_year_ && month == data_history_month_,
                         true,
                         true
                     );
@@ -5386,19 +5172,19 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
                     static_cast<int>(hist_snap.available_years.size()),
                     first_index + kYearsPerPage
                 );
-                draw_picker_button(previous_rect, L"\x2039", 1, format_picker_nav_, 14.0f, false, page > 0, false);
-                draw_picker_button(next_rect, L"\x203A", 1, format_picker_nav_, 14.0f, false, page + 1 < page_count, false);
+                draw_picker_button(navigation.previous, L"\x2039", 1, format_picker_nav_, 14.0f, false, page + 1 < page_count, false);
+                draw_picker_button(navigation.next, L"\x203A", 1, format_picker_nav_, 14.0f, false, page > 0, false);
 
-                std::wstring page_label = std::to_wstring(hist_snap.available_years[first_index]);
+                std::wstring page_label = std::to_wstring(hist_snap.available_years[last_index - 1]);
                 if (first_index + 1 < last_index) {
                     page_label += L" - ";
-                    page_label += std::to_wstring(hist_snap.available_years[last_index - 1]);
+                    page_label += std::to_wstring(hist_snap.available_years[first_index]);
                 }
                 render_target_->DrawText(
                     page_label.c_str(),
                     static_cast<UINT32>(page_label.length()),
                     format_picker_range_,
-                    D2D1::RectF(picker.left + 154.0f, nav_top, next_rect.left - 8.0f, nav_top + 28.0f),
+                    navigation.label,
                     brush_text_primary_
                 );
 
@@ -5436,7 +5222,7 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
                 const float months_label_y = grid_y + visible_year_rows * cell_h +
                     (visible_year_rows - 1) * cell_gap + 14.0f;
                 render_target_->DrawText(
-                    L"MONTHS",
+                    L"Months",
                     6,
                     format_picker_section_,
                     D2D1::RectF(picker.left + 14.0f, months_label_y, picker.right - 14.0f, months_label_y + 14.0f),
@@ -5475,17 +5261,20 @@ void AppRenderer::DrawData(D2D1_SIZE_F rt_size, const TrafficHistorySnapshot& hi
             picker_layer->Release();
         }
     }
-    float data_content_bottom = layout.limit_y + layout.limit_h + 12.0f;
-    if (draw_data_picker) {
-        data_content_bottom = std::max(
-            data_content_bottom,
-            GetDataPickerRect(layout, data_range_idx_ == 2, hist_snap.available_years.size()).bottom + 12.0f
-        );
-    }
-    ReportContentBottom(data_content_bottom);
+    ReportContentBottom(layout.limit_y + layout.limit_h + 12.0f);
+}
+
+const AppActivityItem* AppRenderer::AppAt(int x, int y) const {
+    if (active_tab_ != ActiveTab::Apps || settings_open_ || welcome_tour_.IsOpen() ||
+        update_prompt_open_ || popup_.Open() || MainGraphicsUnavailable() ||
+        y < ContentViewportTop() || y >= ContentViewportBottom()) return nullptr;
+    for (const auto& row : visible_app_rows_)
+        if (IsPointInside(row.bounds,x,y)) return &row.app;
+    return nullptr;
 }
 
 void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot& app_snap) {
+    visible_app_rows_.clear();
     const float side = std::clamp(rt_size.width * 0.032f, 16.0f, 30.0f);
     const float start_x = side;
     const float content_w = rt_size.width - side * 2.0f;
@@ -5497,7 +5286,7 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
     const float restart_button_x = start_x + content_w - restart_button_width;
     const float title_right = restart_button_x - 10.0f;
     render_target_->DrawText(
-        L"APP NETWORK ACTIVITY",
+        L"App network activity",
         20,
         format_app_header_,
         D2D1::RectF(start_x + 4.0f, start_y, title_right, start_y + 20.0f),
@@ -5534,26 +5323,26 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
     } else if (!app_snap.bandwidth_available && !app_snap.status_message.empty()) {
         subtitle = app_snap.status_message;
     } else {
-        subtitle = L"Live rates; session bars with totals below.\nLargest users first. All captured adapters.";
+        subtitle = L"Live rates and session totals across captured adapters.\nRight-click an app for its file and process details.";
     }
     render_target_->DrawText(
         subtitle.c_str(),
         static_cast<UINT32>(subtitle.length()),
         format_app_subtitle_,
         D2D1::RectF(start_x + 4.0f, start_y + 26.0f, start_x + content_w - 4.0f, start_y + 72.0f),
-        brush_text_primary_
+        brush_text_secondary_
     );
 
-    auto apps = app_snap.active_apps;
-    apps.erase(std::remove_if(apps.begin(), apps.end(), [](const AppActivityItem& app) {
-        return app.total_download_bytes == 0 &&
-               app.total_upload_bytes == 0 &&
-               app.active_connections == 0;
-    }), apps.end());
-    // Active apps are pre-sorted in the telemetry snapshot; fallback sort only if ordering invariant violated
-    if (!std::is_sorted(apps.begin(), apps.end(), AppTrafficPresentation::MostUsageFirst)) {
-        std::sort(apps.begin(), apps.end(), AppTrafficPresentation::MostUsageFirst);
+    // The engine already removes empty rows and sorts by session usage.
+    // Retain a fallback for unsorted test/input snapshots without copying
+    // process lists and paths on every render.
+    const auto& source = app_snap.active_apps;
+    std::vector<AppActivityItem> sorted;
+    if (!std::is_sorted(source.begin(), source.end(), AppTrafficPresentation::MostUsageFirst)) {
+        sorted = source;
+        std::sort(sorted.begin(),sorted.end(),AppTrafficPresentation::MostUsageFirst);
     }
+    const auto& apps = sorted.empty() ? source : sorted;
     const uint64_t largest_session_bytes = apps.empty() ? 0 : AppTrafficPresentation::SessionBytes(apps.front());
 
     // At Watchman's compact width the source flex row stacks below the subtitle:
@@ -5612,24 +5401,6 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
     const D2D1_RECT_F table_rect = D2D1::RectF(start_x, table_y, start_x + content_w, table_y + table_height);
     DrawCard(table_rect);
 
-    ID2D1SolidColorBrush* table_header_brush = nullptr;
-    const D2D1_COLOR_F table_header_color = effective_theme_ == ThemeMode::Light
-        ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f)
-        : D2D1::ColorF(0x18 / 255.0f, 0x18 / 255.0f, 0x18 / 255.0f, 1.0f);
-    render_target_->CreateSolidColorBrush(table_header_color, &table_header_brush);
-    if (table_header_brush) {
-        const D2D1_RECT_F table_header_rect = D2D1::RectF(
-            table_rect.left + 1.0f,
-            table_rect.top + 1.0f,
-            table_rect.right - 1.0f,
-            table_y + header_height + 1.0f
-        );
-        render_target_->FillRoundedRectangle(
-            D2D1::RoundedRect(table_header_rect, UIStyle::CORNER_RADIUS_LARGE - 1.0f, UIStyle::CORNER_RADIUS_LARGE - 1.0f),
-            table_header_brush
-        );
-    }
-
     const auto columns = MainContentLayout::GetAppColumns(table_rect.left, content_w);
     const float col_name_right = columns.name_right;
     const float col_down_right = columns.download_right;
@@ -5637,16 +5408,16 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
     const float table_right = columns.right;
     const float cell_padding = 10.0f;
 
-    render_target_->DrawText(L"APPLICATION", 11, format_app_label_,
+    render_target_->DrawText(L"Application", 11, format_app_label_,
         D2D1::RectF(table_rect.left + cell_padding, table_y + 9.0f, col_name_right - 4.0f, table_y + header_height),
         brush_text_secondary_);
-    render_target_->DrawText(L"LIVE DOWN", 9, format_app_label_,
+    render_target_->DrawText(L"Live down", 9, format_app_label_,
         D2D1::RectF(col_name_right + cell_padding, table_y + 9.0f, col_down_right - 4.0f, table_y + header_height),
         brush_text_secondary_);
-    render_target_->DrawText(L"LIVE UP", 7, format_app_label_,
+    render_target_->DrawText(L"Live up", 7, format_app_label_,
         D2D1::RectF(col_down_right + cell_padding, table_y + 9.0f, col_up_right - 4.0f, table_y + header_height),
         brush_text_secondary_);
-    render_target_->DrawText(L"CONNS", 5, format_app_label_,
+    render_target_->DrawText(L"Conns", 5, format_app_label_,
         D2D1::RectF(col_up_right + 2.0f, table_y + 9.0f, table_right - 2.0f, table_y + header_height),
         brush_text_secondary_);
     render_target_->DrawLine(
@@ -5655,9 +5426,6 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
         brush_card_border_,
         1.0f
     );
-    if (table_header_brush) {
-        table_header_brush->Release();
-    }
 
     if (apps.empty()) {
         const std::wstring empty_message = app_snap.requires_admin
@@ -5674,21 +5442,15 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
         return;
     }
 
-    ID2D1SolidColorBrush* alternate_row_brush = nullptr;
-    ID2D1SolidColorBrush* high_usage_row_brush = nullptr;
-    ID2D1SolidColorBrush* icon_brush = nullptr;
-    ID2D1SolidColorBrush* inactive_rate_brush = nullptr;
-    render_target_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, effective_theme_ == ThemeMode::Light ? 0.30f : 0.025f), &alternate_row_brush);
-    render_target_->CreateSolidColorBrush(D2D1::ColorF(0.94f, 0.27f, 0.27f, 0.06f), &high_usage_row_brush);
-    render_target_->CreateSolidColorBrush(effective_theme_ == ThemeMode::Light
-        ? D2D1::ColorF(0.10f, 0.10f, 0.12f, 0.10f) : palette_.ControlHover, &icon_brush);
-    render_target_->CreateSolidColorBrush(effective_theme_ == ThemeMode::Light
-        ? D2D1::ColorF(0x555555, 1.0f) : palette_.TextSecondary, &inactive_rate_brush);
-
+    // Reuse the same pen for all visible rows. Apply the usage tint to
+    // the small monogram instead of painting red blocks behind normal traffic.
+    auto* pen = brush_active_;
+    const auto original_color = pen->GetColor();
+    const bool dark = effective_theme_ == ThemeMode::Dark;
     const auto status_label = [](const std::wstring& status) {
-        if (status == L"live") return std::wstring(L"LIVE");
-        if (status == L"background") return std::wstring(L"BACKGROUND");
-        return std::wstring(L"RECENT");
+        if (status == L"live") return std::wstring(L"Live");
+        if (status == L"background") return std::wstring(L"Background");
+        return std::wstring(L"Recent");
     };
     const auto last_active_label = [](uint64_t seconds) {
         if (seconds <= 3) return std::wstring(L"Last active now");
@@ -5705,8 +5467,8 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
     };
 
     const AppActivityItem* hovered_app = nullptr;
-    const float viewport_top = ContentViewportTop() + CurrentContentScroll();
-    const float viewport_bottom = ContentViewportBottom() + CurrentContentScroll();
+    const float viewport_top = ContentViewportTop() + ContentDrawOffset();
+    const float viewport_bottom = ContentViewportBottom() + ContentDrawOffset();
     float row_y = table_y + header_height;
     for (size_t index = 0; index < apps.size(); ++index) {
         const AppActivityItem& app = apps[index];
@@ -5715,27 +5477,33 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
             row_y += row_height;
             continue;
         }
+        // Keep the identity of the displayed row, including while a new ETW
+        // sample is waiting to be painted or another app overtakes this one.
+        const float offset = ContentDrawOffset();
+        visible_app_rows_.push_back({D2D1::RectF(row_rect.left, row_rect.top-offset,
+            row_rect.right, row_rect.bottom-offset), app});
         const bool high_usage = app_snap.bandwidth_available &&
             AppTrafficPresentation::SessionBytes(app) > 10ULL * 1024ULL * 1024ULL;
-        if (high_usage && high_usage_row_brush) {
-            render_target_->FillRectangle(row_rect, high_usage_row_brush);
-        } else if (index % 2 != 0 && alternate_row_brush) {
-            render_target_->FillRectangle(row_rect, alternate_row_brush);
+        if (IsPointInside(row_rect, mouse_x_, mouse_y_)) {
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(row_rect, 13, 13), brush_hover_);
         }
         if (index + 1 < apps.size()) {
             render_target_->DrawLine(
                 D2D1::Point2F(table_rect.left + 8.0f, row_y + row_height),
                 D2D1::Point2F(table_rect.right - 8.0f, row_y + row_height),
-                brush_sidebar_bg_,
+                brush_card_border_,
                 1.0f
             );
         }
 
         const std::wstring label = status_label(app.status);
-        const float label_width = label == L"BACKGROUND" ? 96.0f : (label == L"RECENT" ? 65.0f : 48.0f);
+        const float label_width = label == L"Background" ? 86.0f : (label == L"Recent" ? 56.0f : 39.0f);
         const float icon_left = table_rect.left + cell_padding;
         const D2D1_RECT_F icon_rect = D2D1::RectF(icon_left, row_y + 12.0f, icon_left + 24.0f, row_y + 36.0f);
-        render_target_->FillRoundedRectangle(D2D1::RoundedRect(icon_rect, 6.0f, 6.0f), icon_brush);
+        auto tile = high_usage ? palette_.AccentDownload : palette_.TextSecondary;
+        tile.a = dark ? .19f : .10f;
+        pen->SetColor(tile);
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(icon_rect, 8, 8), pen);
         wchar_t letter = app.name.empty() ? L"?"[0] : static_cast<wchar_t>(towupper(app.name[0]));
         const std::wstring icon_letter(1, letter);
         render_target_->DrawText(icon_letter.c_str(), 1, format_app_icon_, icon_rect, brush_text_primary_);
@@ -5764,23 +5532,19 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
             status_foreground = effective_theme_ == ThemeMode::Light
                 ? D2D1::ColorF(0.02f, 0.47f, 0.34f, 1.0f) : palette_.AccentSystem;
         }
-        ID2D1SolidColorBrush* status_background_brush = nullptr;
-        ID2D1SolidColorBrush* status_foreground_brush = nullptr;
-        render_target_->CreateSolidColorBrush(status_background, &status_background_brush);
-        render_target_->CreateSolidColorBrush(status_foreground, &status_foreground_brush);
-        const D2D1_RECT_F status_rect = D2D1::RectF(badge_left, row_y + 47.0f, badge_left + label_width, row_y + 65.0f);
-        render_target_->FillRoundedRectangle(D2D1::RoundedRect(status_rect, 8.0f, 8.0f), status_background_brush);
-        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(status_rect, 8.0f, 8.0f), status_foreground_brush, 0.7f);
-        render_target_->DrawText(label.c_str(), static_cast<UINT32>(label.length()), format_app_badge_, status_rect, status_foreground_brush);
-        if (status_background_brush) status_background_brush->Release();
-        if (status_foreground_brush) status_foreground_brush->Release();
+        const auto status_rect = D2D1::RectF(badge_left, row_y + 44, badge_left + label_width, row_y + 62);
+        pen->SetColor(status_background);
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(status_rect, 9, 9), pen);
+        pen->SetColor(status_foreground);
+        render_target_->DrawText(label.c_str(), static_cast<UINT32>(label.size()), format_app_badge_, status_rect, pen);
 
-        const std::wstring last_active = last_active_label(app.last_active_seconds);
+        const std::wstring last_active = AppTrafficPresentation::SessionBytes(app)
+            ? last_active_label(app.last_active_seconds) : L"Connections only";
         render_target_->DrawText(
             last_active.c_str(),
             static_cast<UINT32>(last_active.length()),
             format_app_body_,
-            D2D1::RectF(name_left, row_y + 27.0f, col_name_right - cell_padding, row_y + 44.0f),
+            D2D1::RectF(name_left, row_y + 24.0f, col_name_right - cell_padding, row_y + 41.0f),
             brush_text_secondary_
         );
 
@@ -5792,17 +5556,19 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
                 FormatSpeedWithUnit(bits_per_second / 8.0, value, unit);
                 render_target_->DrawText(value.c_str(), static_cast<UINT32>(value.size()), format_app_body_bold_,
                     D2D1::RectF(area.left, row_y + 10.0f, area.right, row_y + 28.0f),
-                    bits_per_second > 0 ? accent : inactive_rate_brush);
+                    bits_per_second > 0 ? accent : brush_text_secondary_);
                 render_target_->DrawText(unit.c_str(), static_cast<UINT32>(unit.size()), format_app_mono_,
-                    D2D1::RectF(area.left, row_y + 30.0f, area.right, row_y + 46.0f), inactive_rate_brush);
+                    D2D1::RectF(area.left, row_y + 30.0f, area.right, row_y + 46.0f), brush_text_secondary_);
             };
-            draw_live_rate(app.current_download_bps, down_rect, brush_accent_dl_);
-            draw_live_rate(app.current_upload_bps, up_rect, brush_accent_ul_);
+            pen->SetColor(dark ? palette_.AccentDownload : D2D1::ColorF(0x1852C7));
+            draw_live_rate(app.current_download_bps, down_rect, pen);
+            pen->SetColor(dark ? palette_.AccentUpload : D2D1::ColorF(0xAB440B));
+            draw_live_rate(app.current_upload_bps, up_rect, pen);
 
             const auto bar = AppTrafficPresentation::UsageBar(app, largest_session_bytes);
             const auto usage = MainContentLayout::GetAppUsageRow(down_rect.left, up_rect.right);
             const D2D1_RECT_F track = D2D1::RectF(usage.bar_left, row_y + 54.0f, usage.bar_right, row_y + 59.0f);
-            render_target_->FillRectangle(track, brush_sidebar_bg_);
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(track, 2.5f, 2.5f), brush_hover_);
             const float bar_width = track.right - track.left;
             const float split = track.left + static_cast<float>(bar.download) * bar_width;
             render_target_->FillRectangle(D2D1::RectF(track.left, track.top, split, track.bottom), brush_accent_dl_);
@@ -5821,7 +5587,7 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
             render_target_->DrawText(L"\u2014", 1, format_app_body_bold_, up_rect, brush_text_secondary_);
             const wchar_t* reason = app_snap.requires_admin ? L"Requires admin" : L"Capture unavailable";
             render_target_->DrawText(reason, static_cast<UINT32>(wcslen(reason)), format_app_mono_,
-                D2D1::RectF(down_rect.left, row_y + 40.0f, up_rect.right, row_y + 59.0f), inactive_rate_brush);
+                D2D1::RectF(down_rect.left, row_y + 40.0f, up_rect.right, row_y + 59.0f), brush_text_secondary_);
         }
 
         const std::wstring connections = std::to_wstring(app.active_connections);
@@ -5871,10 +5637,7 @@ void AppRenderer::DrawAppMonitor(D2D1_SIZE_F rt_size, const AppActivitySnapshot&
         }
     }
 
-    if (alternate_row_brush) alternate_row_brush->Release();
-    if (high_usage_row_brush) high_usage_row_brush->Release();
-    if (icon_brush) icon_brush->Release();
-    if (inactive_rate_brush) inactive_rate_brush->Release();
+    pen->SetColor(original_color);
     ReportContentBottom(table_rect.bottom + 20.0f);
 }
 
@@ -5887,7 +5650,9 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
     const float content_w = layout.content_w;
     const auto draw_surface = [this](const D2D1_RECT_F& rect, float radius) {
         const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(rect, radius, radius);
-        if (effective_theme_ != ThemeMode::Light) render_target_->FillRoundedRectangle(rounded, brush_card_bg_);
+        brush_card_bg_->SetOpacity(effective_theme_ == ThemeMode::Light ? .82f : 1.f);
+        render_target_->FillRoundedRectangle(rounded, brush_card_bg_);
+        brush_card_bg_->SetOpacity(1);
         render_target_->DrawRoundedRectangle(rounded, brush_card_border_, 1.0f);
     };
 
@@ -5895,9 +5660,9 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
     const D2D1_RECT_F score_card = D2D1::RectF(
         start_x, start_y, start_x + content_w, start_y + layout.quality_h
     );
-    draw_surface(score_card, layout.quality_h / 2.0f);
+    draw_surface(score_card, 18);
 
-    // Green/Amber Dot
+    // A pulse glyph and a text label convey connection health together.
     const bool has_replies = net_snap.ping_samples_received > 0;
     const bool offline = !net_snap.is_connected || !has_replies;
     std::wstring health_label;
@@ -5920,16 +5685,26 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
         health_label = L"Stable";
     }
 
-    ID2D1SolidColorBrush* status_brush = nullptr;
-    render_target_->CreateSolidColorBrush(status_color, &status_brush);
-    render_target_->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(start_x + 37.0f, start_y + 42.0f), 16.0f, 16.0f),
-        status_brush
-    );
+    const auto mark = D2D1::Point2F(start_x + 36, start_y + 42);
+    auto* status_brush = brush_active_;
+    const auto original = status_brush->GetColor();
+    status_brush->SetColor(status_color);
+    status_brush->SetOpacity(.14f);
+    render_target_->FillEllipse(D2D1::Ellipse(mark, 18, 18), status_brush);
+    status_brush->SetOpacity(1);
+    const D2D1_POINT_2F pulse[] = {
+        {mark.x - 11,mark.y}, {mark.x - 6,mark.y}, {mark.x - 3,mark.y - 7},
+        {mark.x + 2,mark.y + 7}, {mark.x + 5,mark.y}, {mark.x + 11,mark.y}
+    };
+    for (size_t i=1; i<std::size(pulse); ++i) {
+        render_target_->DrawLine(pulse[i-1], pulse[i], status_brush, 1.8f);
+        render_target_->FillEllipse(D2D1::Ellipse(pulse[i], .9f,.9f), status_brush);
+    }
+    status_brush->SetColor(original);
 
     // Quality labels
     render_target_->DrawText(
-        L"ICMP HEALTH / WINDOWS ROUTE", 27, format_dashboard_label_,
+        L"ICMP health / Windows route", 27, format_dashboard_label_,
         D2D1::RectF(start_x + 68.0f, start_y + 15.0f, start_x + content_w - 16.0f, start_y + 30.0f),
         brush_text_secondary_
     );
@@ -5961,9 +5736,6 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
         brush_text_secondary_
     );
 
-    if (status_brush) {
-        status_brush->Release();
-    }
 
 
     // 3 Diagnostic split cards: Latency | Jitter | Packet Loss
@@ -5977,7 +5749,7 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
         const std::wstring& value,
         const std::wstring& detail
     ) {
-        draw_surface(rect, 24.0f);
+        draw_surface(rect, 18);
         render_target_->DrawText(
             label, static_cast<UINT32>(wcslen(label)), format_network_metric_label_,
             D2D1::RectF(rect.left + 8.0f, row_y + 15.0f, rect.right - 8.0f, row_y + 30.0f),
@@ -6040,9 +5812,9 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
     const D2D1_RECT_F loss_rect = D2D1::RectF(
         jit_rect.right + metric_gap, row_y, jit_rect.right + metric_gap + card_w, row_y + detail_h
     );
-    draw_metric(lat_rect, L"LATENCY", latency_value, latency_detail);
-    draw_metric(jit_rect, L"JITTER", jitter_value, jitter_detail);
-    draw_metric(loss_rect, L"PACKET LOSS", loss_value, loss_detail);
+    draw_metric(lat_rect, L"Latency", latency_value, latency_detail);
+    draw_metric(jit_rect, L"Jitter", jitter_value, jitter_detail);
+    draw_metric(loss_rect, L"Packet loss", loss_value, loss_detail);
 
 
     // Connection Grid details card
@@ -6051,15 +5823,15 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
     const D2D1_RECT_F grid_card = D2D1::RectF(
         start_x, grid_y, start_x + content_w, grid_y + grid_h
     );
-    draw_surface(grid_card, 24.0f);
+    draw_surface(grid_card, 18);
 
     render_target_->DrawText(
-        L"CONNECTION", 10, format_body_bold_,
+        L"Connection", 10, format_body_bold_,
         D2D1::RectF(start_x + 16.0f, grid_y + 14.0f, start_x + 220.0f, grid_y + 34.0f),
         brush_text_primary_
     );
 
-    const wchar_t* keys[] = { L"TYPE", L"SSID / ADAPTER", L"LINK SPEED", L"LOCAL IP" };
+    const wchar_t* keys[] = { L"Type", L"SSID / adapter", L"Link speed", L"Local IP" };
     std::wstring ssid_str = net_snap.wifi_ssid;
     if (ssid_str.empty()) {
         ssid_str = net_snap.active_adapter_name;
@@ -6111,47 +5883,23 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
     const D2D1_RECT_F icon_card = D2D1::RectF(
         icon_card_x, icon_card_top, icon_card_right, icon_card_top + layout.signal_h
     );
-    D2D1_ROUNDED_RECT icon_round = D2D1::RoundedRect(icon_card, 16.0f, 16.0f);
-    render_target_->FillRoundedRectangle(icon_round, brush_sidebar_bg_);
-    render_target_->DrawRoundedRectangle(icon_round, brush_card_border_, 1.0f);
-
-    if (net_snap.active_adapter_type == L"Wi-Fi") {
-        DrawVectorIcon(
-            render_target_,
-            VectorIcon::Wifi,
-            D2D1::RectF(icon_card.left + 26.0f, icon_card.top + 7.0f, icon_card.right - 26.0f, icon_card.top + 45.0f),
-            brush_accent_sys_,
-            2.0f
-        );
-    } else {
-        render_target_->FillEllipse(
-            D2D1::Ellipse(
-                D2D1::Point2F((icon_card.left + icon_card.right) / 2.0f, icon_card.top + 29.0f),
-                7.0f,
-                7.0f
-            ),
-            net_snap.is_connected ? brush_accent_sys_ : brush_text_secondary_
-        );
-        render_target_->DrawLine(
-            D2D1::Point2F(icon_card.left + 30.0f, icon_card.top + 45.0f),
-            D2D1::Point2F(icon_card.right - 30.0f, icon_card.top + 45.0f),
-            net_snap.is_connected ? brush_accent_sys_ : brush_text_secondary_,
-            3.0f
-        );
+    const auto badge = GetConnectionBadge(net_snap);
+    const auto icon_round = D2D1::RoundedRect(icon_card, 16, 16);
+    auto* signal = net_snap.is_connected ? brush_accent_sys_ : brush_text_secondary_;
+    signal->SetOpacity(effective_theme_ == ThemeMode::Dark ? .11f : .07f);
+    render_target_->FillRoundedRectangle(icon_round, signal);
+    signal->SetOpacity(1);
+    const float cx = (icon_card.left + icon_card.right) / 2;
+    const float center_y = icon_card.top + (badge.detail.empty() ? 32.f : 25.f);
+    DrawVectorIcon(render_target_, badge.icon, D2D1::RectF(cx-16, center_y-16, cx+16, center_y+16),
+        signal, 2.25f);
+    const float title_y = center_y + 20;
+    render_target_->DrawText(badge.title.c_str(), static_cast<UINT32>(badge.title.size()), format_data_period_,
+        D2D1::RectF(icon_card.left+4, title_y, icon_card.right-4, title_y+18), brush_text_primary_);
+    if (!badge.detail.empty()) {
+        render_target_->DrawText(badge.detail.c_str(), static_cast<UINT32>(badge.detail.size()), format_network_signal_label_,
+            D2D1::RectF(icon_card.left+4, title_y+17, icon_card.right-4, title_y+35), brush_text_secondary_);
     }
-
-    std::wstring signal_label = NetworkSignalLabel(net_snap);
-    if (net_snap.active_adapter_type == L"Wi-Fi") {
-        const size_t separator = signal_label.rfind(L' ');
-        if (separator != std::wstring::npos) {
-            signal_label.replace(separator, 1, L"\n");
-        }
-    }
-    render_target_->DrawText(
-        signal_label.c_str(), static_cast<UINT32>(signal_label.size()), format_network_signal_label_,
-        D2D1::RectF(icon_card.left + 6.0f, icon_card.top + 51.0f, icon_card.right - 6.0f, icon_card.bottom - 7.0f),
-        brush_text_secondary_
-    );
 
     // This choice controls monitoring across Watchman, including the dashboard
     // and taskbar widget. It intentionally lives with connection details, not
@@ -6165,7 +5913,7 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
     render_target_->FillRoundedRectangle(adapter_round, brush_card_bg_);
     render_target_->DrawRoundedRectangle(adapter_round, brush_card_border_, 1.0f);
     render_target_->DrawText(
-        L"MONITORING ADAPTER",
+        L"Monitoring adapter",
         18,
         format_network_row_label_,
         D2D1::RectF(adapter_row.left + 12.0f, adapter_row.top + 7.0f, adapter_row.left + 156.0f, adapter_row.bottom - 7.0f),
@@ -6182,14 +5930,9 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
         D2D1::RectF(adapter_row.left + 160.0f, adapter_row.top + 6.0f, adapter_row.right - 30.0f, adapter_row.bottom - 6.0f),
         brush_text_primary_
     );
-    render_target_->DrawText(
-        L">",
-        1,
-        format_body_bold_,
-        D2D1::RectF(adapter_row.right - 22.0f, adapter_row.top + 6.0f, adapter_row.right - 9.0f, adapter_row.bottom - 6.0f),
-        brush_text_primary_
-    );
-
+    const float cy = (adapter_row.top + adapter_row.bottom) * .5f;
+    DrawVectorIcon(render_target_, VectorIcon::ChevronDown,
+        D2D1::RectF(adapter_row.right - 24, cy - 7, adapter_row.right - 10, cy + 7), brush_text_secondary_);
 
     // Speed test card at the bottom
     const float test_y_pos = layout.speed_test_y;
@@ -6204,43 +5947,46 @@ void AppRenderer::DrawNetworkHealth(D2D1_SIZE_F rt_size, const NetworkSnapshot& 
     const D2D1_RECT_F test_rect = D2D1::RectF(
         start_x, test_y_pos, start_x + content_w, test_y_pos + test_h
     );
-    draw_surface(test_rect, 24.0f);
+    draw_surface(test_rect, 18);
 
-    const std::wstring test_heading = L"SPEED TEST";
-    render_target_->DrawText(test_heading.c_str(), static_cast<UINT32>(test_heading.size()), format_body_bold_,
-        D2D1::RectF(start_x + 16.0f, test_y_pos + 14.0f, start_x + content_w - 110.0f, test_y_pos + 34.0f),
+    const auto btn_rect = SpeedActionBounds(layout);
+    render_target_->DrawText(L"Speed test", 10, format_body_bold_,
+        D2D1::RectF(start_x + 16.f, btn_rect.top + 8.f, btn_rect.left - 8.f, btn_rect.bottom),
         brush_text_primary_);
     const std::wstring disclosure = L"Uses substantial data. M-Lab publicly publishes IP, time and results. "
         L"Privacy details and consent are shown before each test.";
     render_target_->DrawText(disclosure.c_str(), static_cast<UINT32>(disclosure.size()), format_app_subtitle_,
-        D2D1::RectF(start_x + 16.0f, test_y_pos + 48.0f, start_x + content_w - 18.0f, test_y_pos + 102.0f),
+        D2D1::RectF(start_x + 16.0f, test_y_pos + 54.0f, start_x + content_w - 16.0f, test_y_pos + 108.0f),
         brush_text_secondary_);
 
-    // Run test button
-    const float btn_w = 84.0f;
-    const float btn_h = 26.0f;
-    const float btn_x = start_x + content_w - btn_w - 16.0f;
-    const float btn_y = test_y_pos + 15.0f;
-    D2D1_RECT_F btn_rect = D2D1::RectF(btn_x, btn_y, btn_x + btn_w, btn_y + btn_h);
-    D2D1_ROUNDED_RECT btn_round = D2D1::RoundedRect(btn_rect, UIStyle::CORNER_RADIUS_LARGE, UIStyle::CORNER_RADIUS_LARGE);
-    
-    bool is_test_running = speed_running;
-    bool hover_run = (mouse_x_ >= btn_x && mouse_x_ <= btn_x + btn_w && mouse_y_ >= btn_y && mouse_y_ <= btn_y + btn_h);
-    if (hover_run) render_target_->FillRoundedRectangle(btn_round, brush_hover_);
-    
-    // Reuse target-owned brushes; no per-speed-frame brush allocation.
-    const D2D1_COLOR_F previous_action = brush_action_bg_->GetColor();
-    brush_action_bg_->SetColor(is_test_running ? D2D1::ColorF(0.85f, 0.22f, 0.22f, 1.0f) : palette_.ActionBackground);
+    const bool is_test_running = speed_running;
+    const bool cancelling = speed.phase == SpeedTestPhase::Cancelling;
+    const bool hover_run = speed.available && !cancelling && IsPointInside(btn_rect, mouse_x_, mouse_y_);
+    const auto btn_round = D2D1::RoundedRect(btn_rect, 16.f, 16.f);
+    const auto previous_action = brush_action_bg_->GetColor();
+    auto action = is_test_running ? D2D1::ColorF(0xBB283D) : palette_.ActionBackground;
+    if (hover_run) { action.r *= .84f; action.g *= .84f; action.b *= .84f; }
+    brush_action_bg_->SetColor(action);
     render_target_->FillRoundedRectangle(btn_round, brush_action_bg_);
     brush_action_bg_->SetColor(previous_action);
-    const std::wstring btn_label = !speed.available ? L"STARTING" :
-        speed.phase == SpeedTestPhase::Cancelling ? L"WAIT..." : is_test_running ? L"CANCEL" : L"RUN TEST";
-    render_target_->DrawText(btn_label.c_str(), static_cast<UINT32>(btn_label.length()), format_limit_button_, btn_rect, brush_tooltip_text_);
+    const std::wstring btn_label = !speed.available ? L"Starting" :
+        cancelling ? L"Stopping" : is_test_running ? L"Cancel" : L"Run test";
+    auto text_bounds = btn_rect;
+    if (speed.available && !is_test_running) {
+        const float x = btn_rect.left + 18.f, y = btn_rect.top + 16.f;
+        const D2D1_POINT_2F points[] = {{x,y-5},{x+8,y},{x,y+5},{x,y-5}};
+        for (int i=0; i<3; ++i) render_target_->DrawLine(points[i], points[i+1], brush_tooltip_text_, 1.5f);
+        text_bounds.left += 16.f;
+    }
+    render_target_->DrawText(btn_label.c_str(), static_cast<UINT32>(btn_label.length()),
+        format_welcome_button_, text_bounds, brush_tooltip_text_);
 
     // Table of speed results
     float res_y = test_y_pos + 112.0f;
-    const wchar_t* res_keys[] = { speed_running ? L"DOWNLOAD" : result_status.download_label,
-        speed_running ? L"UPLOAD" : result_status.upload_label, L"LATENCY", L"SERVER", speed_running ? L"PROGRESS" : L"LAST TESTED" };
+    const wchar_t* res_keys[] = {
+        speed_running || std::wcscmp(result_status.download_label, L"DOWNLOAD") == 0 ? L"Download" : result_status.download_label,
+        speed_running || std::wcscmp(result_status.upload_label, L"UPLOAD") == 0 ? L"Upload" : result_status.upload_label,
+        L"Latency", L"Server", speed_running ? L"Progress" : L"Last tested" };
     
     const auto& result = speed_res;
     const std::wstring dl_val = SpeedTestView::Rate(speed, true);
@@ -6327,34 +6073,13 @@ void AppRenderer::DrawTools(
             mouse_y_ >= rect.top && mouse_y_ <= rect.bottom;
     };
     const auto draw_button = [&](const D2D1_RECT_F& rect, const wchar_t* text, bool accent, bool enabled) {
-        const D2D1_ROUNDED_RECT round = D2D1::RoundedRect(rect, 14.0f, 14.0f);
-        if (accent) {
-            ID2D1SolidColorBrush* accent_brush = nullptr;
-            D2D1_COLOR_F color = effective_theme_ == ThemeMode::Light
-                ? D2D1::ColorF(0.24f, 0.51f, 1.0f) : palette_.ActionBackground;
-            if (!enabled) color.a = 0.45f;
-            render_target_->CreateSolidColorBrush(color, &accent_brush);
-            render_target_->FillRoundedRectangle(round, accent_brush);
-            accent_brush->Release();
-        } else {
-            render_target_->FillRoundedRectangle(round, brush_text_primary_);
-        }
-        if (enabled && contains(rect)) {
-            render_target_->DrawRoundedRectangle(round, brush_hover_, 1.0f);
-        }
-        ID2D1SolidColorBrush* text_brush = nullptr;
-        const D2D1_COLOR_F text_color = (accent || effective_theme_ == ThemeMode::Light)
-            ? D2D1::ColorF(1.0f, 1.0f, 1.0f)
-            : D2D1::ColorF(0.0f, 0.0f, 0.0f);
-        render_target_->CreateSolidColorBrush(text_color, &text_brush);
-        render_target_->DrawText(
-            text,
-            static_cast<UINT32>(wcslen(text)),
-            format_limit_button_,
-            rect,
-            text_brush
-        );
-        text_brush->Release();
+        const float radius = (rect.bottom - rect.top) * .5f;
+        const auto round = D2D1::RoundedRect(rect, radius, radius);
+        auto* fill = enabled ? (accent ? brush_action_bg_ : brush_text_primary_) : brush_hover_;
+        render_target_->FillRoundedRectangle(round, fill);
+        if (enabled && contains(rect)) render_target_->FillRoundedRectangle(round, brush_hover_);
+        render_target_->DrawText(text, static_cast<UINT32>(wcslen(text)), format_limit_button_, rect,
+            enabled ? (accent ? brush_tooltip_text_ : brush_active_text_) : brush_text_secondary_);
     };
 
     // Network diagnostics mirrors the Tauri flow: an idle hint, a running
@@ -6363,17 +6088,26 @@ void AppRenderer::DrawTools(
         start_x, layout.diagnostics_y, start_x + content_w, layout.diagnostics_y + layout.diagnostics_h
     );
     DrawCard(diagnostics_card);
-    render_target_->DrawText(
-        L"NETWORK TROUBLESHOOTER", 22, format_body_bold_,
-        D2D1::RectF(start_x + 20.0f, layout.diagnostics_y + 15.0f, start_x + 286.0f, layout.diagnostics_y + 34.0f),
-        brush_text_primary_
-    );
+    const auto heading = [&](float top, VectorIcon icon, const wchar_t* text) {
+        const auto center = D2D1::Point2F(start_x + 32, top + 30);
+        render_target_->FillEllipse(D2D1::Ellipse(center, 15, 15), brush_hover_);
+        DrawVectorIcon(render_target_, icon, D2D1::RectF(center.x - 9, center.y - 9, center.x + 9, center.y + 9),
+            brush_text_primary_, 1.5f);
+        render_target_->DrawText(text, static_cast<UINT32>(wcslen(text)), format_body_bold_,
+            D2D1::RectF(start_x + 56, top + 22, start_x + content_w - 157, top + 42), brush_text_primary_);
+    };
+    heading(layout.diagnostics_y, VectorIcon::Wifi, L"Network troubleshooter");
     const D2D1_RECT_F diagnostics_button = GetToolsHeaderButtonRect(layout, layout.diagnostics_y);
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+    const bool diagnostics_paused = LicensePaused();
+#else
+    constexpr bool diagnostics_paused = false;
+#endif
     draw_button(
         diagnostics_button,
-        diagnostics_snap.is_running ? L"RUNNING..." : L"RUN DIAGNOSTICS",
+        diagnostics_paused ? L"Paused" : diagnostics_snap.is_running ? L"Running..." : L"Run diagnostics",
         true,
-        !diagnostics_snap.is_running
+        !diagnostics_snap.is_running && !diagnostics_paused
     );
 
     if (diagnostics_snap.is_running) {
@@ -6383,10 +6117,10 @@ void AppRenderer::DrawTools(
             brush_text_secondary_
         );
     } else if (!diagnostics_snap.has_run) {
-        constexpr wchar_t diagnostics_hint[] = L"Click \"Run Diagnostics\" to check your network";
+        constexpr wchar_t diagnostics_hint[] = L"Check connectivity and find network problems.";
         render_target_->DrawText(
             diagnostics_hint, static_cast<UINT32>(std::size(diagnostics_hint) - 1), format_body_,
-            D2D1::RectF(start_x + 26.0f, layout.diagnostics_y + 62.0f, start_x + content_w - 26.0f, layout.diagnostics_y + 84.0f),
+            D2D1::RectF(start_x + 20.0f, layout.diagnostics_y + 62.0f, start_x + content_w - 26.0f, layout.diagnostics_y + 84.0f),
             brush_text_secondary_
         );
     } else {
@@ -6426,20 +6160,15 @@ void AppRenderer::DrawTools(
         start_x, layout.updates_y, start_x + content_w, layout.updates_y + layout.updates_h
     );
     DrawCard(updates_card);
-    render_target_->DrawText(
-        L"UPDATES", 7, format_body_bold_,
-        D2D1::RectF(start_x + 20.0f, layout.updates_y + 15.0f, start_x + 220.0f, layout.updates_y + 34.0f),
-        brush_text_primary_
-    );
+    heading(layout.updates_y, VectorIcon::Undo, L"Updates");
     const D2D1_RECT_F updates_button = GetToolsHeaderButtonRect(layout, layout.updates_y);
     const bool checking_update = update_notice_.Last().status == WatchmanUpdates::Status::Checking;
-    draw_button(updates_button, checking_update ? L"CHECKING..." : L"CHECK FOR UPDATES", true, !checking_update);
+    draw_button(updates_button, checking_update ? L"Checking..." : L"Check for updates", true, !checking_update);
     const D2D1_RECT_F updates_status = D2D1::RectF(
         start_x + 20.0f, layout.updates_y + 56.0f, start_x + content_w - 20.0f, layout.updates_y + 116.0f
     );
     const D2D1_ROUNDED_RECT updates_status_round = D2D1::RoundedRect(updates_status, 18.0f, 18.0f);
-    render_target_->FillRoundedRectangle(updates_status_round, brush_sidebar_bg_);
-    render_target_->DrawRoundedRectangle(updates_status_round, brush_card_border_, 1.0f);
+    render_target_->FillRoundedRectangle(updates_status_round, brush_hover_);
     render_target_->DrawText(
         WatchmanUpdates::StatusText(update_notice_.Last()).c_str(),
         static_cast<UINT32>(WatchmanUpdates::StatusText(update_notice_.Last()).size()), format_body_bold_,
@@ -6459,11 +6188,7 @@ void AppRenderer::DrawTools(
         start_x, layout.export_y, start_x + content_w, layout.export_y + layout.export_h
     );
     DrawCard(export_card);
-    render_target_->DrawText(
-        L"EXPORT CSV", 10, format_body_bold_,
-        D2D1::RectF(start_x + 20.0f, layout.export_y + 15.0f, start_x + 250.0f, layout.export_y + 34.0f),
-        brush_text_primary_
-    );
+    heading(layout.export_y, VectorIcon::Download, L"Export CSV");
 
     const float value_w = std::min(180.0f, std::max(134.0f, content_w * 0.37f));
     const float value_x = start_x + content_w - 20.0f - value_w;
@@ -6475,10 +6200,8 @@ void AppRenderer::DrawTools(
     };
     const auto draw_picker = [&](const D2D1_RECT_F& rect, const std::wstring& value, bool static_pill) {
         const D2D1_ROUNDED_RECT round = D2D1::RoundedRect(rect, 13.0f, 13.0f);
-        if (static_pill) {
-            render_target_->FillRoundedRectangle(round, brush_text_primary_);
-        } else {
-            render_target_->FillRoundedRectangle(round, brush_sidebar_bg_);
+        if (!static_pill) {
+            render_target_->FillRoundedRectangle(round, contains(rect) ? brush_hover_ : brush_card_bg_);
             render_target_->DrawRoundedRectangle(round, brush_card_border_, 1.0f);
             // Native selects use a compact chevron, not a letter-shaped "v".
             const float chevron_x = rect.right - 14.0f;
@@ -6496,29 +6219,21 @@ void AppRenderer::DrawTools(
                 1.25f
             );
         }
-        ID2D1SolidColorBrush* value_brush = brush_text_primary_;
-        if (static_pill) {
-            const D2D1_COLOR_F inverse = effective_theme_ == ThemeMode::Light
-                ? D2D1::ColorF(1.0f, 1.0f, 1.0f)
-                : D2D1::ColorF(0.0f, 0.0f, 0.0f);
-            render_target_->CreateSolidColorBrush(inverse, &value_brush);
-        }
         render_target_->DrawText(
-            value.c_str(), static_cast<UINT32>(value.size()), format_sidebar_,
-            D2D1::RectF(rect.left + 10.0f, rect.top, rect.right - (static_pill ? 10.0f : 30.0f), rect.bottom), value_brush
-        );
-        if (static_pill) value_brush->Release();
+            value.c_str(), static_cast<UINT32>(value.size()), format_theme_choice_,
+            D2D1::RectF(rect.left + 10, rect.top, rect.right - (static_pill ? 10 : 30), rect.bottom),
+            static_pill ? brush_text_secondary_ : brush_text_primary_);
     };
 
     const float first_row_y = layout.export_y + 53.0f;
     const D2D1_RECT_F format_rect = D2D1::RectF(value_x, first_row_y, value_x + value_w, first_row_y + 28.0f);
     const D2D1_RECT_F period_rect = D2D1::RectF(value_x, first_row_y + 36.0f, value_x + value_w, first_row_y + 64.0f);
     const D2D1_RECT_F scope_rect = D2D1::RectF(value_x, first_row_y + 72.0f, value_x + value_w, first_row_y + 100.0f);
-    draw_label(L"FORMAT", first_row_y);
+    draw_label(L"Format", first_row_y);
     draw_picker(format_rect, L"CSV only", true);
-    draw_label(L"PERIOD", first_row_y + 36.0f);
+    draw_label(L"Period", first_row_y + 36.0f);
     draw_picker(period_rect, ToolsExportPeriodLabel(tools_export_period_index_), false);
-    draw_label(uses_month ? L"MONTH" : L"YEAR", first_row_y + 72.0f);
+    draw_label(uses_month ? L"Month" : L"Year", first_row_y + 72.0f);
     const std::wstring scope_value = uses_month
         ? (tools_export_month_.empty() ? L"No data yet" : FormatToolsMonthLabel(tools_export_month_))
         : (tools_export_year_ == 0 ? L"No data yet" : std::to_wstring(tools_export_year_));
@@ -6539,7 +6254,7 @@ void AppRenderer::DrawTools(
 
     const bool can_export = uses_month ? !tools_export_month_.empty() : tools_export_year_ != 0;
     const D2D1_RECT_F export_button = GetToolsDownloadButtonRect(layout);
-    draw_button(export_button, L"DOWNLOAD CSV", false, can_export);
+    draw_button(export_button, L"Download CSV", false, can_export);
 
     if (!tools_export_status_.empty()) {
         ID2D1SolidColorBrush* status_brush = nullptr;
@@ -6602,7 +6317,9 @@ AppRenderer::PreferencesDraft AppRenderer::CapturePreferences() const {
     draft.mainboard_temp_warning_threshold = mainboard_temp_warning_threshold_;
     draft.widget_enabled = widget_enabled_;
     draft.widget_mode = widget_mode_;
+    draft.taskbar_appearance = taskbar_appearance_;
     draft.network_adapter_id = network_adapter_id_;
+    draft.gpu_id = monitored_gpu_id_;
     draft.floating_monitor_enabled = floating_monitor_enabled_;
     draft.floating_monitor_show_cpu = floating_monitor_show_cpu_;
     draft.floating_monitor_show_memory = floating_monitor_show_memory_;
@@ -6676,34 +6393,47 @@ void AppRenderer::SetFloatingMonitorTextWeight(FloatingMonitorText::Weight weigh
 
 void AppRenderer::OpenFloatingMonitorSettings() {
     if (!settings_open_) BeginSettingsSession();
-    else CommitVisibleSettingsEditors();
+    else {
+        CommitVisibleSettingsEditors();
+        wheel_scroll_.Stop();
+        if (settings_section_ != SettingsLayout::floating) StartPageTransition();
+    }
     settings_open_ = true;
-    settings_section_ = 3;
-    settings_appearance_scroll_offset_ = 0.0f;
+    settings_section_ = SettingsLayout::floating;
+    settings_scroll_offset_ = settings_scroll_max_ = 0;
+}
+
+void AppRenderer::RefreshTaskbarPreviewTheme() {
+    settings_light_taskbar_ = ReadWindowsLightTaskbarTheme();
 }
 
 void AppRenderer::BeginSettingsSession() {
+    StartPageTransition();
+    RefreshTaskbarPreviewTheme();
     HideSettingsEditors();
-    settings_general_scroll_offset_ = 0.0f;
-    settings_general_scroll_max_ = 0.0f;
-    settings_widgets_scroll_offset_ = 0.0f;
-    settings_widgets_scroll_max_ = 0.0f;
-    settings_warnings_scroll_offset_ = 0.0f;
-    settings_warnings_scroll_max_ = 0.0f;
-    settings_appearance_scroll_offset_ = 0.0f;
-    settings_appearance_scroll_max_ = 0.0f;
+    EndSettingsScroll();
+    settings_scroll_offset_ = settings_scroll_max_ = 0;
     preferences_draft_ = CapturePreferences();
     preferences_dirty_ = false;
     preferences_apply_requested_ = false;
+    settings_save_status_ = SettingsSaveStatus::None;
+    settings_sliding_toggle_ = nullptr;
+    settings_saved_at_ms_ = 0;
+    settings_cpu_unavailable_ = settings_cpu_setup_open_ = false;
     floating_monitor_reset_position_requested_ = false;
     floating_monitor_display_picker_requested_ = false;
 }
 
 void AppRenderer::MarkPreferencesDirty() {
-    preferences_dirty_ = true;
+    preferences_dirty_ = floating_monitor_reset_position_requested_ || !(preferences_draft_ == CapturePreferences());
+    if (settings_save_status_ == SettingsSaveStatus::Saved) {
+        settings_save_status_ = SettingsSaveStatus::None;
+        settings_saved_at_ms_ = 0;
+    }
 }
 
 void AppRenderer::RestorePreferencesDraft() {
+    settings_sliding_toggle_ = nullptr;
     HideSettingsEditors();
     preferences_draft_ = CapturePreferences();
     preferences_dirty_ = false;
@@ -6712,61 +6442,44 @@ void AppRenderer::RestorePreferencesDraft() {
 }
 
 void AppRenderer::UseRecommendedPreferences() {
+    settings_sliding_toggle_ = nullptr;
     HideSettingsEditors();
-    if (settings_section_ == 3) {
-        preferences_draft_.floating_monitor_text_color = CLR_INVALID;
-        preferences_draft_.floating_monitor_upload_color = CLR_INVALID;
-        preferences_draft_.floating_monitor_download_color = CLR_INVALID;
-        preferences_draft_.floating_monitor_cpu_color = CLR_INVALID;
-        preferences_draft_.floating_monitor_memory_color = CLR_INVALID;
-        preferences_draft_.floating_monitor_show_cpu = FloatingMonitorLayout::default_show_cpu;
-        preferences_draft_.floating_monitor_show_memory = FloatingMonitorLayout::default_show_memory;
-        preferences_draft_.floating_monitor_font_size = FloatingMonitorLayout::default_font_size;
-        preferences_draft_.floating_monitor_text_weight = FloatingMonitorText::default_weight;
-        MarkPreferencesDirty();
-        return;
+    PreferencesDraft defaults{};
+    auto& d = preferences_draft_;
+    if (settings_section_ == SettingsLayout::general) {
+        d.autostart_enabled = defaults.autostart_enabled;
+        d.use_bits_per_second = defaults.use_bits_per_second;
+        d.hide_hardware_gauges = defaults.hide_hardware_gauges;
+        d.theme = defaults.theme;
+        d.monthly_data_limit_bytes = defaults.monthly_data_limit_bytes;
+        d.network_adapter_id.clear();
+        d.gpu_id.clear();
+    } else if (settings_section_ == SettingsLayout::alerts) {
+        d.alerts_enabled = defaults.alerts_enabled;
+        d.traffic_warning_gigabytes = defaults.traffic_warning_gigabytes;
+        const auto rules = d.Rules();
+        const auto recommended = defaults.Rules();
+        for (size_t i = 0; i < rules.size(); ++i) {
+            rules[i].enabled = recommended[i].enabled;
+            rules[i].threshold = recommended[i].threshold;
+        }
+    } else if (settings_section_ == SettingsLayout::taskbar) {
+        d.taskbar_appearance = defaults.taskbar_appearance;
+        d.widget_mode = defaults.widget_mode;
+    } else {
+        for (auto* color : d.FloatingColors()) *color = CLR_INVALID;
+        d.floating_monitor_show_cpu = defaults.floating_monitor_show_cpu;
+        d.floating_monitor_show_memory = defaults.floating_monitor_show_memory;
+        d.floating_monitor_font_size = defaults.floating_monitor_font_size;
+        d.floating_monitor_text_weight = defaults.floating_monitor_text_weight;
+        d.floating_monitor_always_on_top = defaults.floating_monitor_always_on_top;
+        d.floating_monitor_lock_position = defaults.floating_monitor_lock_position;
+        d.floating_monitor_click_through = defaults.floating_monitor_click_through;
+        d.floating_monitor_transparent_background = defaults.floating_monitor_transparent_background;
+        d.floating_monitor_opacity = defaults.floating_monitor_opacity;
+        d.floating_monitor_display_device.clear();
+        floating_monitor_reset_position_requested_ = false;
     }
-    PreferencesDraft recommended = CapturePreferences();
-    recommended.autostart_enabled = true;
-    recommended.use_bits_per_second = false;
-    recommended.hide_hardware_gauges = false;
-    recommended.theme = ThemeMode::Light;
-    recommended.monthly_data_limit_bytes = 0;
-    recommended.alerts_enabled = true;
-    recommended.traffic_warning_enabled = false;
-    recommended.traffic_warning_threshold = 500;
-    recommended.traffic_warning_gigabytes = false;
-    recommended.memory_warning_enabled = true;
-    recommended.memory_warning_threshold = 90;
-    recommended.cpu_temp_warning_enabled = true;
-    recommended.cpu_temp_warning_threshold = 80;
-    recommended.gpu_temp_warning_enabled = true;
-    recommended.gpu_temp_warning_threshold = 80;
-    recommended.disk_temp_warning_enabled = true;
-    recommended.disk_temp_warning_threshold = 80;
-    recommended.mainboard_temp_warning_enabled = true;
-    recommended.mainboard_temp_warning_threshold = 80;
-    recommended.widget_enabled = true;
-    recommended.widget_mode = TaskbarWidgetMode::All;
-    recommended.floating_monitor_enabled = false;
-    recommended.floating_monitor_show_cpu = FloatingMonitorLayout::default_show_cpu;
-    recommended.floating_monitor_show_memory = FloatingMonitorLayout::default_show_memory;
-    recommended.floating_monitor_always_on_top = true;
-    recommended.floating_monitor_lock_position = false;
-    recommended.floating_monitor_click_through = false;
-    recommended.floating_monitor_transparent_background = false;
-    recommended.floating_monitor_opacity = 92;
-    recommended.floating_monitor_display_device.clear();
-
-    recommended.floating_monitor_text_color = CLR_INVALID;
-    recommended.floating_monitor_upload_color = CLR_INVALID;
-    recommended.floating_monitor_download_color = CLR_INVALID;
-    recommended.floating_monitor_cpu_color = CLR_INVALID;
-    recommended.floating_monitor_memory_color = CLR_INVALID;
-
-    recommended.floating_monitor_font_size = FloatingMonitorLayout::default_font_size;
-    recommended.floating_monitor_text_weight = FloatingMonitorText::default_weight;
-    preferences_draft_ = std::move(recommended);
     MarkPreferencesDirty();
 }
 
@@ -6793,7 +6506,10 @@ void AppRenderer::CommitPreferencesDraft() {
     mainboard_temp_warning_threshold_ = preferences_draft_.mainboard_temp_warning_threshold;
     widget_enabled_ = preferences_draft_.widget_enabled;
     widget_mode_ = preferences_draft_.widget_mode;
+    taskbar_appearance_ = TaskbarAppearance::Normalize(preferences_draft_.taskbar_appearance);
+    InvalidateWidgetFrame();
     network_adapter_id_ = preferences_draft_.network_adapter_id;
+    monitored_gpu_id_ = preferences_draft_.gpu_id;
     floating_monitor_enabled_ = preferences_draft_.floating_monitor_enabled;
     floating_monitor_show_cpu_ = preferences_draft_.floating_monitor_show_cpu;
     floating_monitor_show_memory_ = preferences_draft_.floating_monitor_show_memory;
@@ -6816,7 +6532,19 @@ void AppRenderer::CommitPreferencesDraft() {
     floating_monitor_text_weight_ = FloatingMonitorText::FromSaved(static_cast<int>(preferences_draft_.floating_monitor_text_weight));
     SetTheme(preferences_draft_.theme);
     preferences_dirty_ = false;
+    settings_save_status_ = SaveSettings() ? SettingsSaveStatus::Saved : SettingsSaveStatus::Failed;
+    settings_saved_at_ms_ = animate_navigation_ && settings_save_status_ == SettingsSaveStatus::Saved
+        ? MainGraphicsTime() : 0;
     preferences_apply_requested_ = true;
+}
+
+const wchar_t* AppRenderer::SettingsSaveMessage() const {
+    switch (settings_save_status_) {
+    case SettingsSaveStatus::Saved:
+        return settings_numeric_field_ == SettingsNumericField::None ? L"Settings saved" : nullptr;
+    case SettingsSaveStatus::Failed: return L"Couldn't save";
+    default: return nullptr;
+    }
 }
 
 void AppRenderer::HideSettingsEditors() {
@@ -6840,6 +6568,10 @@ void AppRenderer::CommitSettingsNumericInput() {
         return;
     }
 
+    if (settings_numeric_select_all_) {
+        CancelSettingsNumericInput();
+        return;
+    }
     const std::wstring text = settings_numeric_text_;
     settings_numeric_field_ = SettingsNumericField::None;
     settings_numeric_text_.clear();
@@ -6938,25 +6670,6 @@ void AppRenderer::SetFloatingMonitorDisplayDevice(const std::wstring& display_de
     floating_monitor_display_device_ = display_device;
 }
 
-bool AppRenderer::ChooseAppearanceColor(HWND hwnd, COLORREF& color, COLORREF automatic_color) {
-    static COLORREF custom_colors[16]{};
-    CHOOSECOLORW chooser{};
-    chooser.lStructSize = sizeof(chooser);
-    chooser.hwndOwner = hwnd;
-    chooser.rgbResult = color == CLR_INVALID ? automatic_color : color;
-    chooser.lpCustColors = custom_colors;
-    chooser.Flags = CC_FULLOPEN | CC_RGBINIT;
-    if (!ChooseColorW(&chooser)) {
-        return false;
-    }
-    color = chooser.rgbResult;
-    MarkPreferencesDirty();
-    return true;
-}
-
-
-
-
 WarningsSettingsLayout AppRenderer::GetMeasuredWarningsLayout(float left, float right, float top, float scroll) {
     const float width = std::max(1.0f, right - left - 28.0f);
     if (settings_warning_text_width_ != width || !settings_sensor_setup_text_.layout || !settings_warning_details_text_.layout) {
@@ -6966,120 +6679,806 @@ WarningsSettingsLayout AppRenderer::GetMeasuredWarningsLayout(float left, float 
             width, settings_warning_details_text_);
         settings_warning_text_width_ = width;
     }
+    float cpu_help_height = 0;
+    if (settings_cpu_setup_open_) {
+        const float help_width = std::max(1.0f, width - 24.0f);
+        if (!settings_cpu_help_text_.layout || settings_cpu_help_width_ != help_width ||
+                settings_cpu_help_connected_ != settings_cpu_provider_connected_) {
+            settings_cpu_help_width_ = help_width;
+            settings_cpu_help_connected_ = settings_cpu_provider_connected_;
+            SettingsText::CreateParagraph(dwrite_factory_, format_dashboard_note_,
+                settings_cpu_help_connected_ ? WarningsSettingsText::cpu_sensor_missing : WarningsSettingsText::cpu_setup,
+                help_width, settings_cpu_help_text_);
+        }
+        cpu_help_height = settings_cpu_help_text_.height;
+    }
     return GetWarningsSettingsLayout(left, right, top, scroll,
-        settings_sensor_setup_text_.height, settings_warning_details_text_.height);
+        settings_sensor_setup_text_.height, settings_warning_details_text_.height, cpu_help_height);
 }
 
-void AppRenderer::DrawSettingsModal(D2D1_SIZE_F rt_size, const DashboardSnapshot& dash_snap) {
-    // Keep the page visible around the dialog, but never through its surface.
-    D2D1_RECT_F overlay = D2D1::RectF(0.0f, 0.0f, rt_size.width, rt_size.height);
-    ID2D1SolidColorBrush* modal_overlay = nullptr;
-    render_target_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.6f), &modal_overlay);
-    render_target_->FillRectangle(overlay, modal_overlay);
-    modal_overlay->Release();
+namespace {
+// One mutable brush for the modal. Temporary text alignment stays local to
+// each call so that the dashboard can continue to share its font resources.
+struct SettingsPainter {
+    using Rect = D2D1_RECT_F;
+    ID2D1RenderTarget* target;
+    ID2D1SolidColorBrush* pen;
+    IDWriteTextFormat *body, *bold, *note_format, *choice;
+    bool dark;
+    int mouse_x, mouse_y;
+    const UIStyle::ColorPalette& palette;
+    const bool* moving_toggle;
+    float thumb_position;
+    const D2D1_COLOR_F ink = palette.TextPrimary;
+    const D2D1_COLOR_F muted = palette.TextSecondary;
+    const D2D1_COLOR_F border = palette.CardBorder;
+    const D2D1_COLOR_F line = D2D1::ColorF(ink.r, ink.g, ink.b, dark ? 0.16f : 0.15f);
+    const D2D1_COLOR_F field = dark ? D2D1::ColorF(0x222225) : D2D1::ColorF(0xFFFFFF, 0.62f);
+    const D2D1_COLOR_F field_edge = dark ? D2D1::ColorF(0x45454B) : D2D1::ColorF(0x332132,.23f);
+    const D2D1_COLOR_F accent = palette.AccentDownload;
+    const D2D1_COLOR_F hover = palette.ControlHover;
+    const D2D1_COLOR_F inverse = palette.Background;
+    const D2D1_COLOR_F inactive = D2D1::ColorF(dark ? 0x787878 : 0x656565);
 
-    const SettingsModalLayout layout = GetSettingsModalLayout(rt_size);
-    const float mx = layout.x;
-    const float my = layout.y;
-    const float mw = layout.width;
-    const float mh = layout.height;
-    const D2D1_RECT_F modal_rect = D2D1::RectF(mx, my, mx + mw, my + mh);
+    ID2D1SolidColorBrush* Color(D2D1_COLOR_F color) const {
+        pen->SetColor(color);
+        return pen;
+    }
+    bool Hot(Rect r) const { return IsPointInside(r, mouse_x, mouse_y); }
+    void Fill(Rect r, D2D1_COLOR_F color, float radius = 8) const {
+        target->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), Color(color));
+    }
+    void Stroke(Rect r, D2D1_COLOR_F color, float radius = 8, float width = 1) const {
+        target->DrawRoundedRectangle(D2D1::RoundedRect(r, radius, radius), Color(color), width);
+    }
+    void Line(float x1, float y1, float x2, float y2, D2D1_COLOR_F color, float width = 1) const {
+        target->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), Color(color), width);
+    }
+    void Divider(Rect r) const { Line(r.left, r.bottom + .5f, r.right, r.bottom + .5f, line); }
+    void Text(Rect r, const std::wstring& value, IDWriteTextFormat* fmt, D2D1_COLOR_F color,
+              DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
+              DWRITE_WORD_WRAPPING wrapping = DWRITE_WORD_WRAPPING_NO_WRAP) const {
+        if (r.right <= r.left || r.bottom <= r.top || value.empty()) return;
+        const auto a = fmt->GetTextAlignment();
+        const auto p = fmt->GetParagraphAlignment();
+        const auto w = fmt->GetWordWrapping();
+        fmt->SetTextAlignment(align);
+        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fmt->SetWordWrapping(wrapping);
+        target->DrawText(value.c_str(), static_cast<UINT32>(value.size()), fmt, r, Color(color), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        fmt->SetTextAlignment(a);
+        fmt->SetParagraphAlignment(p);
+        fmt->SetWordWrapping(w);
+    }
+    void Card(Rect r, const wchar_t* label = nullptr) const {
+        Fill(r, palette.CardBackground, UIStyle::CORNER_RADIUS_LARGE);
+        Stroke(r, border, UIStyle::CORNER_RADIUS_LARGE);
+        if (label) Text(SettingsLayout::Row(r, 9, 26), label, bold, ink);
+    }
+    void Button(Rect r, const wchar_t* label, bool selected = false, bool enabled = true) const {
+        const float radius = (r.bottom - r.top) / 2;
+        Fill(r, selected ? ink : (enabled && Hot(r) ? hover : field), radius);
+        if (!selected) Stroke(r, enabled ? (Hot(r) ? muted : field_edge) : line, radius);
+        Text(r, label, choice, selected ? inverse : (enabled ? ink : inactive), DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    void Picker(Rect r, const std::wstring& label) const {
+        Fill(r, Hot(r) ? hover : field);
+        Stroke(r, Hot(r) ? muted : field_edge);
+        const float x = r.right - 18, y = (r.top + r.bottom) / 2;
+        Text(D2D1::RectF(r.left + 12, r.top, x - 12, r.bottom), label, choice, ink);
+        Line(x - 4,y - 2,x,y + 2,muted,1.6f);
+        Line(x,y + 2,x + 4,y - 2,muted,1.6f);
+    }
+    void Switch(float right, float center, const bool& value, bool inverted = false) const {
+        const bool on = value != inverted;
+        Fill(D2D1::RectF(right - 40, center - 11, right, center + 11), on ? ink : inactive, 11);
+        const float position = moving_toggle == &value
+            ? (inverted ? 1.0f - thumb_position : thumb_position)
+            : (on ? 1.0f : 0.0f);
+        target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(right - 29 + 18 * position, center), 8, 8),
+            Color(on ? inverse : D2D1::ColorF(0xFFFFFF)));
+    }
+    void Toggle(Rect r, const wchar_t* label, const bool& on, const wchar_t* note = nullptr, bool inverted = false) const {
+        using D2D1::RectF;
+        const float mid = (r.top + r.bottom) / 2;
+        if (Hot(r)) Fill(RectF(r.left - 8, r.top + 2, r.right + 8, r.bottom - 2), hover);
+        Text(RectF(r.left, r.top, r.right - 48, note ? mid + 2 : r.bottom), label, body, ink);
+        if (note) Text(RectF(r.left, mid, r.right - 48, r.bottom - 4), note, note_format, muted);
+        Switch(r.right, mid, on, inverted);
+    }
+    static unsigned RGBColor(COLORREF c) {
+        return (GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c);
+    }
+    static float Luminance(unsigned rgb) {
+        const auto channel = [](unsigned v) {
+            const float c = (v & 255) / 255.f;
+            return c <= .04045f ? c / 12.92f : std::pow((c + .055f) / 1.055f, 2.4f);
+        };
+        return .2126f * channel(rgb >> 16) + .7152f * channel(rgb >> 8) + .0722f * channel(rgb);
+    }
+    using Palette = std::array<COLORREF, TaskbarAppearance::color_count>;
+    Palette Colors(Rect card, const Palette& stored, Palette resolved, unsigned preview_background) const {
+        using namespace SettingsLayout;
+        Card(card, L"Colors");
+        const wchar_t* names[] = {L"Values", L"Upload", L"Download", L"CPU", L"Memory"};
+        const bool compact = card.right - card.left < 380;
+        const float base = Luminance(preview_background) + .05f;
+        const auto caution = D2D1::ColorF(dark ? 0xFFCE84 : 0x925000);
+        bool warn = false;
+        for (int i = 0; i < static_cast<int>(stored.size()); ++i) {
+            const Rect row = ColorRow(card, i), picker = ColorPicker(row), reset = ResetColor(row);
+            const bool custom = stored[i] != CLR_INVALID;
+            if (custom) resolved[i] = stored[i];
+            const unsigned rgb = RGBColor(resolved[i]);
+            Text(RectF(row.left, row.top, reset.left - 2, row.bottom), names[i], compact ? choice : body, ink);
+            if (custom) {
+                const float value = Luminance(rgb) + .05f;
+                if (std::max(base, value) < 3.f * std::min(base, value)) {
+                    warn = true;
+                    if (!compact) Text(RectF(row.left + 76, row.top, reset.left - 8, row.bottom),
+                        L"Low contrast", note_format, caution);
+                }
+                Button(reset, L"Reset");
+            } else Text(reset, L"Auto", note_format, muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            Fill(picker, Hot(picker) ? hover : field);
+            Stroke(picker, Hot(picker) ? accent : border);
+            const auto sample = RectF(picker.left + 9, picker.top + 7, picker.left + 29, picker.bottom - 7);
+            Fill(sample, D2D1::ColorF(rgb), 5);
+            // Bound the swatch independently of the chosen color and of the app theme.
+            Stroke(sample, D2D1::ColorF(dark ? 0xA0A0A0 : 0x6B6B6B), 5, 1.4f);
+            wchar_t hex[8]{};
+            swprintf_s(hex, L"#%06X", rgb);
+            Text(RectF(sample.right + 4, picker.top, picker.right - 4, picker.bottom), hex, choice, ink, DWRITE_TEXT_ALIGNMENT_CENTER);
+            if (i < 4) Divider(row);
+        }
+        Text(Row(card, 9, 26), warn && compact ? L"Low contrast in preview" :
+            (compact ? L"Select a color" : L"Select a swatch to edit"), note_format, warn && compact ? caution : muted,
+            DWRITE_TEXT_ALIGNMENT_TRAILING);
+        return resolved;
+    }
+};
 
-    const D2D1_ROUNDED_RECT card_round = D2D1::RoundedRect(
-        modal_rect,
-        UIStyle::CORNER_RADIUS_LARGE,
-        UIStyle::CORNER_RADIUS_LARGE
-    );
-    ID2D1SolidColorBrush* modal_shadow = nullptr;
-    ID2D1SolidColorBrush* modal_surface = nullptr;
-    render_target_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.26f), &modal_shadow);
-    D2D1_COLOR_F modal_color = palette_.CardBackground;
-    modal_color.a = 1.0f;
-    render_target_->CreateSolidColorBrush(modal_color, &modal_surface);
-    const D2D1_ROUNDED_RECT shadow_round = D2D1::RoundedRect(
-        D2D1::RectF(modal_rect.left + 2.0f, modal_rect.top + 5.0f, modal_rect.right + 2.0f, modal_rect.bottom + 5.0f),
-        UIStyle::CORNER_RADIUS_LARGE,
-        UIStyle::CORNER_RADIUS_LARGE
-    );
-    render_target_->FillRoundedRectangle(shadow_round, modal_shadow);
-    render_target_->FillRoundedRectangle(card_round, modal_surface);
-    modal_shadow->Release();
-    modal_surface->Release();
-    render_target_->DrawRoundedRectangle(card_round, brush_chart_grid_, 1.0f);
+// These examples share the app's palette, bitmap and text formats. The whole
+// scene is drawn in a 356 x 222 viewport, with no child windows or live actions.
+struct WelcomeIllustration {
+    const SettingsPainter& ui;
+    ID2D1Bitmap* logo;
+    IDWriteTextFormat* value;
+    float ms;
 
-    const float header_bottom = my + SettingsHeaderLayout::height;
-    const auto replay = WatchmanWelcome::ReplayButton(mx, my, mw);
+    void Panel(D2D1_RECT_F r, float radius = 16, bool menu = false) const {
+        if (menu) {
+            auto shadow = r;
+            shadow.top += 3;
+            shadow.bottom += 3;
+            ui.Fill(shadow, D2D1::ColorF(0, .10f), radius);
+        }
+        ui.Fill(r, menu ? D2D1::ColorF(ui.dark ? 0x232323 : 0xFFFFFF) : ui.palette.CardBackground, radius);
+        ui.Stroke(r, ui.border, radius);
+    }
+
+    // Draw the example pointer inside the illustration only. The system
+    // cursor stays under the user's control, including while dragging.
+    void Pointer(float x, float y, float click = 0) const {
+        using namespace Microsoft::WRL;
+        using D2D1::Point2F;
+        if (click > 0 && click < 1) {
+            auto ring = ui.accent;
+            ring.a = 1 - click;
+            const float r = 5 + 16 * click;
+            ui.target->DrawEllipse(D2D1::Ellipse(Point2F(x, y), r, r), ui.Color(ring), 2);
+        }
+        ComPtr<ID2D1Factory> factory;
+        ComPtr<ID2D1PathGeometry> shape;
+        ComPtr<ID2D1GeometrySink> path;
+        ui.target->GetFactory(&factory);
+        if (!factory || FAILED(factory->CreatePathGeometry(&shape)) || FAILED(shape->Open(&path))) return;
+        const D2D1_POINT_2F points[] = {Point2F(x + 3, y + 15), Point2F(x + 6, y + 11),
+            Point2F(x + 9, y + 16), Point2F(x + 12, y + 14), Point2F(x + 9, y + 9), Point2F(x + 14, y + 8)};
+        path->BeginFigure(Point2F(x, y), D2D1_FIGURE_BEGIN_FILLED);
+        path->AddLines(points, static_cast<UINT32>(std::size(points)));
+        path->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (SUCCEEDED(path->Close())) {
+            ui.target->FillGeometry(shape.Get(), ui.Color(D2D1::ColorF(0xFFFFFF)));
+            ui.target->DrawGeometry(shape.Get(), ui.Color(D2D1::ColorF(0x101010)), 1.2f);
+        }
+    }
+
+    // Illustrative readings for the tour only. Both the opening scene and
+    // the close-to-tray animation use the same compact dashboard.
+    void SpeedCards(float elapsed) const {
+        using namespace D2D1;
+        using WatchmanWelcome::Progress;
+        for (int i = 0; i < 2; ++i) {
+            const float x = 1 + 182.f * i;
+            const float y = 1 + 8 * (1 - Progress(elapsed, i * 95.f, 300));
+            Panel(RectF(x, y, x + 172, y + 80), 16);
+            const auto color = i ? ui.palette.AccentUpload : ui.accent;
+            auto tint = color;
+            tint.a = .14f;
+            ui.target->FillEllipse(Ellipse(Point2F(x + 24, y + 24), 11, 11), ui.Color(tint));
+            const float tip = y + (i ? 19 : 29);
+            ui.Line(x + 24, y + (i ? 29 : 19), x + 24, tip, color, 1.8f);
+            for (float side : {-1.f, 1.f}) ui.Line(x + 24, tip, x + 24 + side * 4.5f, y + 24, color, 1.8f);
+            ui.Text(RectF(x + 43, y + 10, x + 161, y + 38), i ? L"Upload" : L"Download", ui.choice, ui.ink);
+            ui.Text(RectF(x + 14, y + 39, x + 56, y + 69), i ? L"1.2" : L"8.6", value, ui.ink);
+            ui.Text(RectF(x + 56, y + 46, x + 140, y + 68), L"MB/s", ui.choice, ui.muted);
+        }
+    }
+
+    void Dashboard() const {
+        using D2D1::RectF;
+        using WatchmanWelcome::Progress;
+        SpeedCards(ms);
+        const auto history = UIStyle::GetHistoryPalette(ui.dark ? ThemeMode::Dark : ThemeMode::Light);
+        Panel(RectF(1, 93, 355, 221));
+        ui.Text(RectF(16, 99, 160, 125), L"Last 7 days", ui.bold, ui.ink);
+        ui.Text(RectF(164, 99, 340, 125), L"Sample data (GB)", ui.choice, ui.muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        // Like Data, newest first. Both portions of each sample use the same
+        // scale, and the value above a bar is its download and upload sum.
+        constexpr int down[] = {62, 28, 45, 59, 19, 41, 34};
+        constexpr int up[] = {12, 10, 6, 26, 9, 20, 7};
+        constexpr const wchar_t* days[] = {L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat"};
+        SYSTEMTIME local{};
+        GetLocalTime(&local);
+        const float scale = 52.f / 85;
+        for (int i = 0; i < 7; ++i) {
+            const float cx = 37 + i * 47.f;
+            const int total = down[i] + up[i];
+            const float step = scale * Progress(ms, 220 + i * 45.f, 350);
+            const float top = 195 - total * step;
+            if (step > 0) {
+                ui.Fill(RectF(cx - 14, top, cx + 14, 195), history.Upload, 3);
+                ui.Fill(RectF(cx - 14, 195 - down[i] * step, cx + 14, 195), history.Download, 0);
+                wchar_t number[8]{};
+                swprintf_s(number, L"%d.%d", total / 10, total % 10);
+                ui.Text(RectF(cx-21, top-19, cx+21, top-1), number, ui.choice, ui.ink, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            ui.Text(RectF(cx-21, 196, cx+21, 216), days[(local.wDayOfWeek + 7 - i) % 7],
+                ui.choice, ui.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+    }
+
+    void Apps() const {
+        using D2D1::RectF;
+        using WatchmanWelcome::Progress;
+        Panel(RectF(1, 16, 355, 196));
+        ui.Text(RectF(17, 23, 184, 50), L"App activity", ui.bold, ui.ink);
+        ui.Text(RectF(196, 23, 339, 50), L"Sample data", ui.note_format, ui.muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        constexpr const wchar_t* names[] = {L"Browser", L"Cloud sync", L"Chat"};
+        constexpr const wchar_t* rates[] = {L"6.4 MB/s", L"1.8 MB/s", L"0.4 MB/s"};
+        constexpr float widths[] = {250, 96, 39};
+        for (int i = 0; i < 3; ++i) {
+            const float y = 57 + i * 44.f;
+            if (i == 0) DrawVectorIcon(ui.target, VectorIcon::Globe, RectF(16, y + 3, 33, y + 20), ui.Color(ui.ink));
+            if (i == 1) {
+                ui.Stroke(RectF(17, y + 9, 32, y + 17), ui.ink, 4);
+                ui.target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(23, y + 10), 5, 5), ui.Color(ui.ink));
+                ui.Fill(RectF(19, y + 9, 28, y + 16), D2D1::ColorF(ui.dark ? 0x101010 : 0xFFFFFF), 3);
+            }
+            if (i == 2) {
+                ui.Stroke(RectF(17, y + 5, 31, y + 16), ui.ink, 5);
+                ui.Line(21, y + 16, 18, y + 19, ui.ink);
+            }
+            ui.Text(RectF(42, y, 184, y + 23), names[i], ui.choice, ui.ink);
+            ui.Text(RectF(187, y, 339, y + 23), rates[i], ui.choice, ui.ink, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            ui.Fill(RectF(42, y + 26, 339, y + 30), ui.line, 2);
+            const float w = widths[i] * Progress(ms, i * 80.f, 440);
+            if (w > 0) ui.Fill(RectF(42, y + 26, 42 + w, y + 30), ui.accent, 2);
+        }
+        if (ms >= 300) {
+            const float move = Progress(ms, 300, 360);
+            Pointer(131 + 45 * move, 145 - 68 * move, Progress(ms, 660, 260));
+        }
+        if (ms < 720) return;
+        const float top = 96 + 11 * (1 - Progress(ms, 720, 280));
+        Panel(RectF(189, top, 347, top + 103), 13, true);
+        constexpr const wchar_t* actions[] = {L"Open file location", L"Copy name", L"Search online"};
+        for (int i = 0; i < 3; ++i) {
+            const float y = top + 21 + i * 30.f;
+            ui.Text(RectF(224, y - 13, 343, y + 13), actions[i], ui.choice, ui.ink);
+            if (i == 0) {
+                ui.Stroke(RectF(201, y - 4, 214, y + 5), ui.muted, 2);
+                ui.Line(202, y - 6, 207, y - 6, ui.muted);
+            } else if (i == 1) {
+                ui.Stroke(RectF(204, y - 3, 213, y + 6), ui.muted, 2);
+                ui.Line(201, y + 3, 201, y - 6, ui.muted);
+                ui.Line(201, y - 6, 210, y - 6, ui.muted);
+            } else {
+                ui.target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(206, y - 1), 5, 5), ui.Color(ui.muted));
+                ui.Line(210, y + 3, 214, y + 7, ui.muted, 1.3f);
+            }
+        }
+    }
+
+    void Clock(float right, float y, bool tray = false) const {
+        const float x = right - (tray ? 164 : 86);
+        ui.Line(x - 4, y + 2, x, y - 2, ui.ink, 1.3f);
+        ui.Line(x, y - 2, x + 4, y + 2, ui.ink, 1.3f);
+        const float wifi = right - (tray ? 87 : 65);
+        DrawVectorIcon(ui.target, VectorIcon::Wifi, D2D1::RectF(wifi - 8, y - 8, wifi + 8, y + 8), ui.Color(ui.ink));
+        if (tray) {
+            const float speaker = right - 62;
+            ui.Fill(D2D1::RectF(speaker - 7, y - 2, speaker - 2, y + 2), ui.ink, 0);
+            ui.Line(speaker - 4, y - 2, speaker - 1, y - 5, ui.ink);
+            ui.Line(speaker - 4, y + 2, speaker - 1, y + 5, ui.ink);
+            ui.Line(speaker - 1, y - 5, speaker - 1, y + 5, ui.ink);
+            for (float d : {2.f, 5.f}) {
+                ui.Line(speaker + d, y - d, speaker + d + 2, y, ui.ink);
+                ui.Line(speaker + d + 2, y, speaker + d, y + d, ui.ink);
+            }
+        }
+        ui.Text(D2D1::RectF(x + 33, y - 13, right - 10, y + 13), L"9:41", ui.choice, ui.ink,
+            DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+
+    void Tray() const {
+        using D2D1::RectF;
+        using WatchmanWelcome::Progress;
+        Panel(RectF(52, 180, 304, 221), 10);
+        Clock(304, 200, true);
+        const float closed = Progress(ms, 285, 445);
+        if (closed < 1) {
+            D2D1_MATRIX_3X2_F previous;
+            ui.target->GetTransform(&previous);
+            const float k = 1 - closed * .95f;
+            ui.target->SetTransform(D2D1::Matrix3x2F::Scale(k, k) *
+                D2D1::Matrix3x2F::Translation(56 + closed * 116, 22 + closed * 170) * previous);
+            Panel(RectF(0, 0, 244, 136), 12, true);
+            if (logo) ui.target->DrawBitmap(logo, RectF(11, 9, 29, 27));
+            ui.Text(RectF(36, 0, 170, 36), L"Watchman", ui.choice, ui.ink);
+            if (ms > 170) ui.Fill(RectF(209, 5, 237, 31), ui.line, 7);
+            DrawVectorIcon(ui.target, VectorIcon::Close, RectF(215, 10, 231, 26), ui.Color(ui.ink));
+            ui.Line(0, 36, 244, 36, ui.line);
+            D2D1_MATRIX_3X2_F mini{};
+            ui.target->GetTransform(&mini);
+            ui.target->SetTransform(D2D1::Matrix3x2F::Scale(.62f, .62f) *
+                D2D1::Matrix3x2F::Translation(12, 61) * mini);
+            SpeedCards(1000.f);
+            ui.target->SetTransform(previous);
+        }
+        if (ms > 780) ui.Fill(RectF(162, 185, 194, 216), ui.line, 7);
+        if (logo) ui.target->DrawBitmap(logo, RectF(167, 189, 189, 211));
+        if (ms >= 120) {
+            const float move = Progress(ms, 320, 590);
+            Pointer(278 - 95 * move, 40 + 164 * move, Progress(ms, 930, 330));
+        }
+        if (ms < 1050) return;
+        // Match the tray menu in its default state (taskbar on, floating off).
+        constexpr const wchar_t* items[] = {L"Open Watchman", L"Hide Taskbar Widget",
+            L"Show Floating Monitor", L"Floating monitor options...", L"Monitoring status...",
+            L"Run as administrator", L"Restart Watchman", L"Exit"};
+        const float top = 1 + 7 * (1 - Progress(ms, 1050, 350));
+        Panel(RectF(70, top, 287, top + 171), 6, true);
+        for (int i = 0; i < 8; ++i) {
+            const float y = top + 6 + i * 19.f + (i >= 5 ? 7 : 0);
+            ui.Text(RectF(102, y, 281, y + 19), items[i], ui.choice, ui.ink);
+            if (i == 1) {
+                ui.Line(81, y + 10, 84, y + 13, ui.ink, 1.4f);
+                ui.Line(84, y + 13, 90, y + 6, ui.ink, 1.4f);
+            }
+            if (i == 4) ui.Line(80, y + 22, 277, y + 22, ui.line);
+        }
+    }
+};
+} // namespace
+
+bool AppRenderer::DrawWelcomeTour(D2D1_SIZE_F rt_size, uint64_t now) {
+    using namespace WatchmanWelcome;
+    using D2D1::RectF;
+    const int index = welcome_tour_.PageIndex();
+    const auto& page = pages[index];
+    if (!welcome_started_ms_) welcome_started_ms_ = now;
+    const float elapsed = animate_navigation_ && now >= welcome_started_ms_
+        ? static_cast<float>(now - welcome_started_ms_) : static_cast<float>(page.animation_ms);
+    const float offset = 8 * (1 - Progress(elapsed, 0, 220));
+    const auto layout = GetLayout(rt_size.width, rt_size.height, index);
+    const auto rect = [](Rect r) { return RectF(r.left, r.top, r.right, r.bottom); };
+
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pen;
+    if (FAILED(render_target_->CreateSolidColorBrush(palette_.TextPrimary, &pen))) return false;
+    SettingsPainter ui{render_target_, pen.Get(), format_body_, format_body_bold_, format_dashboard_note_,
+        format_theme_choice_, effective_theme_ == ThemeMode::Dark, mouse_x_, mouse_y_, palette_, nullptr, 0};
+    render_target_->FillRectangle(RectF(0, 0, rt_size.width, rt_size.height), ui.Color(D2D1::ColorF(0, .66f)));
+    D2D1_MATRIX_3X2_F previous{};
+    render_target_->GetTransform(&previous);
+    const auto& card = layout.card;
+    render_target_->SetTransform(D2D1::Matrix3x2F::Translation(card.left, card.top) * previous);
+    DrawAppBackground(D2D1::SizeF(Width(card), Height(card)), 20);
+    render_target_->SetTransform(previous);
+    ui.Stroke(rect(card), ui.border, 20);
+    auto brand = rect(layout.brand);
+    if (titlebar_logo_bitmap_) {
+        render_target_->DrawBitmap(titlebar_logo_bitmap_, RectF(brand.left, brand.top, brand.left + 24, brand.bottom));
+        brand.left += 34;
+    }
+    ui.Text(brand, L"WATCHMAN", format_titlebar_title_, ui.ink);
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    if (index == 0 && brand.right - brand.left > 190) {
+        brand.left += 102;
+        ui.Text(brand, license_.Status(), ui.choice, WatchmanLicense::Ink(license_.Color(),ui.dark));
+    }
+#endif
+
+    const auto& art = layout.illustration;
+    const float scale = (std::min)(Width(art) / 356, Height(art) / 222);
+    if (scale > 0) {
+        const float x = (art.left + art.right - 356 * scale) / 2;
+        const float y = (art.top + art.bottom - 222 * scale) / 2 + offset;
+        render_target_->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+            D2D1::Matrix3x2F::Translation(x, y) * previous);
+        const WelcomeIllustration scene{ui, titlebar_logo_bitmap_, format_welcome_title_, elapsed};
+        switch (index) {
+        case 0: scene.Dashboard(); break;
+        case 1: scene.Apps(); break;
+        case 2: {
+            const auto monitors = GetMonitorPreviews({0, 0, 356, 222}, Progress(elapsed, 180, 870));
+            scene.Panel(rect(monitors.strip), 12);
+            scene.Clock(monitors.strip.right, 176);
+            DrawWelcomeMonitorPreviews(monitors, pen.Get());
+            ui.Stroke(rect(monitors.floating), ui.border, 6);
+            scene.Pointer(monitors.floating.right - 12, monitors.floating.bottom - 7, Progress(elapsed, 80, 310));
+            break;
+        }
+        case 3: scene.Tray(); break;
+        }
+        render_target_->SetTransform(previous);
+    }
+
+    const float text_width = Width(layout.body);
+    if (welcome_text_page_ != index || welcome_text_width_ != text_width ||
+        !welcome_text_[Title].layout || !welcome_text_[Description].layout) {
+        SettingsText::CreateParagraph(dwrite_factory_, format_welcome_title_, page.text[Title],
+            text_width, welcome_text_[Title]);
+        SettingsText::CreateParagraph(dwrite_factory_, format_welcome_body_, page.text[Description], text_width,
+            welcome_text_[Description], {page.emphasis[0], page.emphasis[1]}, description_line_height);
+        welcome_text_page_ = index;
+        welcome_text_width_ = text_width;
+    }
+    const auto content = GetContent(layout, {welcome_text_[Title].height, welcome_text_[Description].height}, welcome_scroll_);
+    welcome_scroll_ = content.scroll;
+    welcome_scroll_max_ = content.scroll_max;
+    render_target_->PushAxisAlignedClip(rect(layout.body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (size_t i = 0; i < welcome_text_.size(); ++i) {
+        const auto& paragraph = welcome_text_[i];
+        const auto& area = content.text[i];
+        if (paragraph.layout) render_target_->DrawTextLayout(D2D1::Point2F(area.left, area.top + offset), paragraph.layout.Get(),
+            brush_text_primary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    render_target_->PopAxisAlignedClip();
+    if (content.scroll_max > 0) {
+        const float track = Height(layout.body);
+        const float thumb = (std::max)(20.0f, track * track / (track + content.scroll_max));
+        const float top = layout.body.top + (track - thumb) * content.scroll / content.scroll_max;
+        ui.Fill(RectF(layout.body.right + 6, top, layout.body.right + 9, top + thumb), ui.muted, 1.5f);
+    }
+
+    ui.Line(card.left, card.bottom - 78.5f, card.right, card.bottom - 78.5f, ui.line);
+    const float segment = (Width(layout.step) + 4) / page_count;
+    const float top = layout.step.top + 6;
+    for (int i = 0; i < page_count; ++i) {
+        const float left = layout.step.left + segment * i;
+        ui.Fill(RectF(left, top, left + segment - 4, top + 4), i <= index ? ui.ink : ui.line, 2);
+    }
+    const std::wstring counter = std::to_wstring(index + 1) + L" of " + std::to_wstring(page_count);
+    ui.Text(RectF(layout.step.left, top + 6, layout.step.right, top + 28), counter, ui.note_format, ui.ink);
+    const bool dashboard = !settings_open_ && active_tab_ == ActiveTab::Dashboard;
+    const auto button = [&](Rect bounds, const wchar_t* label, Control control) {
+        const auto area = rect(bounds);
+        const bool primary = control == Control::Next;
+        const bool hot = ui.Hot(area);
+        if (primary) ui.Fill(area, hot ? ui.muted : ui.ink, 22);
+        else if (hot) ui.Fill(area, ui.line, 22);
+        if (control == Control::Back) ui.Stroke(area, ui.border, 22);
+        auto text = area;
+        if (primary) {
+            text.right -= 20;
+            const float x = area.right - (Width(bounds) < 150 ? 17 : 22);
+            const float y = (area.top + area.bottom) / 2;
+            ui.Line(x - 10, y, x, y, ui.inverse, 1.3f);
+            ui.Line(x - 5, y - 5, x, y, ui.inverse, 1.3f);
+            ui.Line(x - 5, y + 5, x, y, ui.inverse, 1.3f);
+        }
+        ui.Text(text, label, format_welcome_button_, primary ? ui.inverse : ui.ink, DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (welcome_keyboard_focus_ && welcome_tour_.Focused() == control)
+            ui.Stroke(RectF(area.left - 3, area.top - 3, area.right + 3, area.bottom + 3), ui.ink, 25, 1.5f);
+    };
+    button(layout.skip, L"Skip tour", Control::Skip);
+    if (welcome_tour_.CanGoBack()) button(layout.back, L"Back", Control::Back);
+    button(layout.next, welcome_tour_.NextLabel(dashboard), Control::Next);
+    return elapsed < page.animation_ms;
+}
+
+IDWriteTextFormat* AppRenderer::SettingsPreviewFont(bool floating) {
+    if (!floating && preferences_draft_.taskbar_appearance.font == TaskbarAppearance::Font::JetBrainsMono)
+        return format_widget_;
+    const float size = floating ? float(preferences_draft_.floating_monitor_font_size) :
+        TaskbarWidgetLayout::GetTypography(TaskbarAppearance::Font::Bahnschrift, 11, 96).pixels;
+    const auto weight = floating ? static_cast<DWRITE_FONT_WEIGHT>(
+        FloatingMonitorText::Value(preferences_draft_.floating_monitor_text_weight)) : DWRITE_FONT_WEIGHT_LIGHT;
+    if (!settings_preview_font_ || settings_preview_floating_ != floating ||
+        settings_preview_font_->GetFontSize() != size || settings_preview_font_->GetFontWeight() != weight) {
+        settings_preview_floating_ = floating;
+        const auto family = floating ? FloatingMonitorText::family : TaskbarWidgetLayout::bahnschrift_family;
+        if (FAILED(dwrite_factory_->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", settings_preview_font_.ReleaseAndGetAddressOf()))) {
+            return floating ? format_floating_preview_ : format_widget_;
+        }
+    }
+    return settings_preview_font_.Get();
+}
+
+#ifdef WATCHMAN_LICENSE_PREVIEW
+namespace {
+constexpr wchar_t demo_path[] = L"Software\\Dhoni Labs\\Watchman\\LicensePreview";
+}
+void AppRenderer::LoadLicenseDemo() {
+    const auto now = std::time(nullptr);
+#ifndef WATCHMAN_RENDER_TESTING
+    uint64_t packed = 0;
+    DWORD size = sizeof(packed);
+    if (RegGetValueW(HKEY_CURRENT_USER, demo_path, L"DemoV1", RRF_RT_REG_QWORD, nullptr, &packed, &size) == ERROR_SUCCESS) {
+        const auto saved = WatchmanLicense::Record::Unpack(packed);
+        if (saved.Valid(now)) {
+            license_.record = saved;
+            DWORD cents = 0;
+            size = sizeof(cents);
+            if (RegGetValueW(HKEY_CURRENT_USER, demo_path, L"DemoOrderCents", RRF_RT_REG_DWORD,
+                nullptr, &cents, &size) == ERROR_SUCCESS && WatchmanLicense::Offer::ValidPrice(int(cents)))
+                license_.checkout.cents = int(cents);
+        }
+    }
+#endif
+    const bool fresh = !license_.record.started;
+    license_.Tick(now);
+    if (fresh) SaveLicenseDemo();
+}
+
+void AppRenderer::SaveLicenseDemo() {
+#ifndef WATCHMAN_RENDER_TESTING
+    // Keep the sample receipt stable across restarts and later offer changes.
+    const DWORD cents = license_.checkout.cents;
+    const bool price_saved = RegSetKeyValueW(HKEY_CURRENT_USER, demo_path, L"DemoOrderCents", REG_DWORD,
+        &cents, sizeof(cents)) == ERROR_SUCCESS;
+    const uint64_t packed = license_.record.Pack();
+    license_.storage_error = RegSetKeyValueW(HKEY_CURRENT_USER, demo_path, L"DemoV1", REG_QWORD,
+        &packed, sizeof(packed)) != ERROR_SUCCESS || !price_saved;
+#endif
+}
+
+#endif
+
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+void AppRenderer::RefreshLicensePreview() {
+    license_.Tick(std::time(nullptr));
+}
+
+void AppRenderer::OpenLicensePreview() {
+    limit_editor_ = {};
+    popup_.Close();
+    if (!settings_open_) BeginSettingsSession();
+    else CommitVisibleSettingsEditors();
+    wheel_scroll_.Stop();
+    license_.Leave();
+    settings_section_ = SettingsLayout::license;
+    settings_open_ = true;
+    license_focus_ = -1;
+    settings_scroll_offset_ = settings_scroll_max_ = 0;
+}
+
+void AppRenderer::ApplyLicenseAction(WatchmanLicense::Action action) {
+    using namespace WatchmanLicense;
+#if defined(WATCHMAN_PRODUCTION) || defined(WATCHMAN_CHECKOUT_REHEARSAL)
+    if (action == Action::Buy) {
+        const auto address = license_.CheckoutAddress();
+        if (!address.empty()) {
+            const auto result = ShellExecuteW(nullptr,L"open",address.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+            license_.CheckoutOpened(reinterpret_cast<INT_PTR>(result)>32);
+        }
+        return;
+    }
+#endif
+#ifdef WATCHMAN_LICENSE_PREVIEW
+    const auto old = license_.record;
+#endif
+    if (!license_.Apply(action,std::time(nullptr))) return;
+#ifdef WATCHMAN_LICENSE_PREVIEW
+    if (old.state != license_.record.state || old.started != license_.record.started) SaveLicenseDemo();
+#endif
+    wheel_scroll_.Stop();
+    settings_scroll_offset_ = settings_scroll_max_ = 0;
+    license_focus_ = -1;
+    if (action == Action::Dashboard || action == Action::History) {
+        DismissSettings();
+        SetActiveTab(action == Action::History ? ActiveTab::Data : ActiveTab::Dashboard);
+    }
+}
+
+bool AppRenderer::HandleLicenseKey(HWND hwnd, WPARAM key) {
+    if (!settings_open_ || settings_section_ != SettingsLayout::license) return false;
+    using namespace WatchmanLicense;
+    if (key == VK_ESCAPE) {
+        if (license_.page == Page::Overview) DismissSettings();
+        else ApplyLicenseAction(Action::Home);
+        return true;
+    }
+#ifdef WATCHMAN_LICENSE_PREVIEW
+    const bool show_options = !preferences_dirty_ && settings_numeric_field_ == SettingsNumericField::None &&
+        settings_save_status_ != SettingsSaveStatus::Failed;
+#else
+    constexpr bool show_options = false;
+#endif
+    if (key == VK_TAB) {
+        const auto view = license_.Content();
+        const auto m = SettingsLayout::Get(render_size_);
+        const auto layout = Arrange(m,license_,view,0);
+        const int count = static_cast<int>(view.actions.size());
+        const int first = license_.Entry() ? -1 : 0;
+        license_focus_ += GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
+        const int last = show_options ? count : count - 1;
+        if (license_focus_ < first) license_focus_ = last;
+        if (license_focus_ > last) license_focus_ = first;
+        license_.editing = license_focus_ == -1;
+        if (license_focus_ != count) {
+            const auto r = license_.editing ? layout.input : layout.buttons[license_focus_];
+            wheel_scroll_.Stop();
+            settings_scroll_offset_ = std::clamp(r.bottom - m.Bottom() + 5, 0.f, layout.maximum);
+        }
+        return true;
+    }
+    if (key == VK_RETURN) {
+        const auto view = license_.Content();
+        if (license_.editing) ApplyLicenseAction(Action::Verify);
+#ifdef WATCHMAN_LICENSE_PREVIEW
+        else if (show_options && license_focus_ == static_cast<int>(view.actions.size()))
+            ApplyLicenseAction(license_.page == Page::Scenarios ? Action::Home : Action::Scenarios);
+#endif
+        else if (license_focus_ >= 0 && license_focus_ < static_cast<int>(view.actions.size()))
+            ApplyLicenseAction(view.actions[license_focus_].action);
+        return true;
+    }
+    if (!license_.editing) return false;
+    if (key == VK_DELETE) { license_.selected = true; license_.Type(L'\b'); return true; }
+    if (!(GetKeyState(VK_CONTROL) & 0x8000)) return false;
+    if (key == 'A') { license_.selected = true; return true; }
+    if (key != 'V') return false;
+    if (OpenClipboard(hwnd)) {
+        if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+            if (const auto text = static_cast<const wchar_t*>(GlobalLock(data))) {
+                auto limit = (std::min)(size_t{64}, GlobalSize(data)/sizeof(wchar_t));
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+                // A complete pasted key replaces the previous attempt, even after a refocus.
+                if (limit >= 40) {
+                    const std::wstring_view pasted(text, wcsnlen_s(text,limit));
+                    if (pasted.size() >= 40) license_.selected = true;
+                }
+#endif
+                for (size_t i=0; i<limit && text[i]; ++i) license_.Type(text[i]);
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+    }
+    return true;
+}
+
+bool AppRenderer::HandleLicenseCharacter(wchar_t c) {
+    if (!settings_open_ || settings_section_ != SettingsLayout::license || !license_.editing) return false;
+    license_.Type(c);
+    return true;
+}
+
+void AppRenderer::DrawLicenseBadge(float width) {
+    const auto badge = WatchmanLicense::Badge(width);
+    if (badge.right <= badge.left) return;
+    const auto ink = WatchmanLicense::Ink(license_.Color(), effective_theme_ == ThemeMode::Dark);
+    const auto old = brush_text_primary_->GetColor();
+    const bool hot = IsPointInside(badge, mouse_x_, mouse_client_y_);
+    const bool verified = license_.Activated() && !license_.Busy();
+    const float phase = verified ? license_motion_.Progress() : 1.f;
+    const float pulse = 4.f * phase * (1.f - phase);
+    auto tint = ink;
+    tint.a = (hot ? .20f : .10f) + .11f * pulse;
+    const auto pill = D2D1::RoundedRect(badge,14,14);
+    brush_text_primary_->SetColor(tint);
+    render_target_->FillRoundedRectangle(pill, brush_text_primary_);
+    tint.a = (hot ? .68f : .28f) + .28f * pulse;
+    brush_text_primary_->SetColor(tint);
+    render_target_->DrawRoundedRectangle(pill, brush_text_primary_);
+    brush_text_primary_->SetColor(ink);
+    auto text = badge;
+    if (badge.right - badge.left >= 104) {
+        const float x = badge.left + 16;
+        render_target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x,24),6,6), brush_text_primary_,1.2f);
+        if (verified) {
+            WatchmanLicense::Checkmark(render_target_,brush_text_primary_,x,24,3,1.3f,(phase-.06f)*1.7f);
+        } else {
+            render_target_->DrawLine({x,20.5f},{x,24},brush_text_primary_,1.2f);
+            render_target_->DrawLine({x,24},{x+2.6f,25.5f},brush_text_primary_,1.2f);
+        }
+        text.left += 17;
+    }
+    const auto label = license_.Status();
+    render_target_->DrawText(label.c_str(), static_cast<UINT32>(label.size()), format_titlebar_button_,
+        text, brush_text_primary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    brush_text_primary_->SetColor(old);
+}
+
+void AppRenderer::DrawLicensePause(D2D1_SIZE_F size) {
+    using namespace D2D1;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pen;
+    if (FAILED(render_target_->CreateSolidColorBrush(palette_.TextPrimary,&pen))) return;
+    const bool dark = effective_theme_ == ThemeMode::Dark;
+    SettingsPainter ui{render_target_,pen.Get(),format_body_,format_body_bold_,format_dashboard_note_,
+        format_theme_choice_,dark,mouse_x_,mouse_client_y_,palette_,nullptr,0};
+    const float w = size.width;
+    ui.Card(RectF(18,111,w-18,372));
+    ui.Text(RectF(44,130,w-44,167),license_.Status(),format_dashboard_value_,WatchmanLicense::Ink(license_.Color(),dark));
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+    ui.Text(RectF(44,172,w-44,198),L"Monitoring is paused. Your history is safe.",ui.bold,ui.ink);
+    ui.Text(RectF(44,199,w-44,220),L"Check your access or enter a license key to resume.",ui.choice,ui.muted);
+#else
+    ui.Text(RectF(44,172,w-44,198),L"Live displays are paused. Your history is safe.",ui.bold,ui.ink);
+    ui.Text(RectF(44,199,w-44,220),L"Background recording continues.",ui.choice,ui.muted);
+#endif
+    ui.Button(WatchmanLicense::PausedButton(w),L"Open license settings",true);
+    ui.Button(WatchmanLicense::HistoryButton(w),L"View saved data");
+}
+#endif
+
+void AppRenderer::DrawSettingsModal(D2D1_SIZE_F rt_size, const DashboardSnapshot& dash_snap, uint64_t now) {
+    using namespace SettingsLayout;
+    using D2D1::Point2F;
+    const auto m = Get(rt_size);
+    const float mx = m.x, my = m.y, mw = m.width;
+    const float left = m.Left(), right = m.Right(), rail = mx + m.navigation_width;
+    const bool narrow = right - left < 380;
+    const bool dark = effective_theme_ == ThemeMode::Dark;
+    auto& d = preferences_draft_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pen;
+    if (FAILED(render_target_->CreateSolidColorBrush(palette_.TextPrimary, &pen))) return;
+    const float thumb_position = settings_sliding_toggle_ ? SettingsTogglePosition(*settings_sliding_toggle_, now) : 0.0f;
+    SettingsPainter ui{render_target_, pen.Get(), format_body_, format_body_bold_, format_dashboard_note_,
+        format_theme_choice_, dark, mouse_x_, mouse_y_, palette_, settings_sliding_toggle_, thumb_position};
+    // The app background is already painted. Use the same title and footer
+    // surfaces as the dashboard so the pastel layers show through in Light.
+    ui.Fill(RectF(mx, my, mx + mw, my + 62), palette_.SidebarBackground, 0);
+    ui.Fill(RectF(mx, m.Bottom() + 8, mx + mw, my + m.height), palette_.SidebarBackground, 0);
+    ui.Line(mx, my + 62.5f, mx + mw, my + 62.5f, ui.border);
+    ui.Line(rail + .5f, my + 62, rail + .5f, m.Bottom() + 8, ui.line);
+    ui.Line(mx, m.Bottom() + 8.5f, mx + mw, m.Bottom() + 8.5f, ui.border);
+    const auto replay = m.QuickTour();
     const auto header = SettingsHeaderLayout::Get(mx, my, replay.left,
         settings_title_text_width_, settings_version_text_width_);
-    const auto rect = [](const SettingsHeaderLayout::Rect& area) {
-        return D2D1::RectF(area.left, area.top, area.right, area.bottom);
-    };
-    render_target_->DrawText(L"SETTINGS", 8, format_dashboard_value_, rect(header.title),
-        brush_text_primary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    const auto rect = [](const auto& r) { return RectF(r.left, r.top, r.right, r.bottom); };
+    ui.Text(rect(header.title), L"Settings", format_dashboard_value_, ui.ink);
 
-    // A non-interactive, theme-aware badge identifies the running build on
-    // every Settings page, without displacing Quick tour or the close control.
-    render_target_->FillRoundedRectangle(D2D1::RoundedRect(rect(header.version), 8, 8), brush_active_);
     settings_version_layout_->SetMaxWidth(header.version_text.right - header.version_text.left);
     settings_version_layout_->SetMaxHeight(header.version_text.bottom - header.version_text.top);
+#if defined(WATCHMAN_TASKBAR_PREVIEW) && !defined(WATCHMAN_INSTALLED_TEST)
+    const auto version_label_length = static_cast<UINT32>(WatchmanVersion::Label().size() + 5);
+#else
+    const auto version_label_length = static_cast<UINT32>(WatchmanVersion::Label().size());
+#endif
     settings_version_layout_->SetFontSize(SettingsHeaderLayout::version_font_size * header.version_font_scale,
-        DWRITE_TEXT_RANGE{0, static_cast<UINT32>(WatchmanVersion::Label().size())});
+        DWRITE_TEXT_RANGE{0, version_label_length});
     render_target_->DrawTextLayout(D2D1::Point2F(header.version_text.left, header.version_text.top),
-        settings_version_layout_, brush_text_primary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    const auto replay_rect = D2D1::RectF(replay.left, replay.top, replay.right, replay.bottom);
-    render_target_->FillRoundedRectangle(D2D1::RoundedRect(replay_rect, 8.0f, 8.0f),
-        IsPointInside(replay_rect, mouse_x_, mouse_y_) ? brush_active_ : brush_popup_bg_);
-    render_target_->DrawRoundedRectangle(D2D1::RoundedRect(replay_rect, 8.0f, 8.0f), brush_chart_grid_, 1.0f);
-    render_target_->DrawText(L"Quick tour", 10, format_limit_button_, replay_rect, brush_text_primary_);
-    D2D1_RECT_F close_box = D2D1::RectF(mx + mw - 40.0f, my + 20.0f, mx + mw - 15.0f, my + 45.0f);
-    if (hover_settings_close_) {
-        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mx + mw - 27.5f, my + 32.5f), 15.0f, 15.0f), brush_hover_);
-    }
-    DrawVectorIcon(render_target_, VectorIcon::Close, close_box, brush_text_primary_, 1.5f);
-    render_target_->DrawLine(
-        D2D1::Point2F(mx + 1.0f, header_bottom + 0.5f),
-        D2D1::Point2F(mx + mw - 1.0f, header_bottom + 0.5f),
-        brush_chart_grid_,
-        0.5f
-    );
+        settings_version_layout_, brush_text_secondary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    ui.Button(replay, L"Quick tour");
 
-    const float nav_left = mx + 12.0f;
-    const float nav_right = mx + layout.navigation_width - 8.0f;
-    const float nav_top = my + 84.0f;
-    const float content_left = mx + layout.navigation_width + 26.0f;
-    const float content_right = mx + mw - 18.0f;
-    const float content_width = content_right - content_left;
-    // Subtle sidebar divider
-    render_target_->DrawLine(
-        D2D1::Point2F(mx + layout.navigation_width + 0.5f, header_bottom),
-        D2D1::Point2F(mx + layout.navigation_width + 0.5f, my + mh - 18.0f),
-        brush_chart_grid_,
-        0.5f
-    );
+    const auto back = m.Back();
+    const float center_y = (back.top + back.bottom) / 2;
+    const float tip_x = back.left + 11;
+    ui.Fill(back, ui.Hot(back) ? ui.ink : ui.field, 16);
+    ui.Stroke(back, ui.border, 16);
+    const auto back_ink = ui.Hot(back) ? ui.inverse : ui.ink;
+    ui.Line(tip_x, center_y, tip_x + 11, center_y, back_ink, 1.5f);
+    ui.Line(tip_x, center_y, tip_x + 4, center_y - 4, back_ink, 1.5f);
+    ui.Line(tip_x, center_y, tip_x + 4, center_y + 4, back_ink, 1.5f);
+    ui.Text(RectF(back.left + 25, back.top, back.right - 6, back.bottom), L"Back",
+        ui.choice, back_ink, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    // The settings references use a small, consistent line-icon family rather
-    // than unrelated font glyphs. Draw the important shapes directly so they
-    // remain visually stable when a machine falls back from Fluent Icons.
-    enum SettingsSymbol {
-        SettingsGear,
-        SettingsGrid,
-        SettingsWarning,
-        SettingsPower,
-        SettingsBits,
-        SettingsEyeOff,
-        SettingsMonitor,
-        SettingsChip,
-        SettingsMemory,
-        SettingsPin,
-        SettingsLock,
-        SettingsMouse,
-        SettingsTraffic,
-        SettingsThermometer,
-        SettingsGpu,
-        SettingsDisk,
-        SettingsBoard,
-        SettingsInfo,
-    };
+    enum SettingsSymbol { SettingsGear, SettingsGrid, SettingsWarning, SettingsMonitor, SettingsKey };
     const auto draw_settings_symbol = [&](SettingsSymbol symbol, const D2D1_RECT_F& bounds, ID2D1Brush* brush) {
         const float w = bounds.right - bounds.left;
         const float h = bounds.bottom - bounds.top;
@@ -7093,7 +7492,7 @@ void AppRenderer::DrawSettingsModal(D2D1_SIZE_F rt_size, const DashboardSnapshot
         const float stroke = unit >= 34.0f ? 1.6f : 1.25f;
         switch (symbol) {
         case SettingsGear:
-            DrawVectorIcon(render_target_, VectorIcon::Gear, bounds, brush, stroke);
+            DrawVectorIcon(render_target_, VectorIcon::Gear, r(-.38f, -.38f, .38f, .38f), brush, stroke);
             break;
         case SettingsGrid:
             for (int row = 0; row < 2; ++row) {
@@ -7112,1086 +7511,374 @@ void AppRenderer::DrawSettingsModal(D2D1_SIZE_F rt_size, const DashboardSnapshot
             render_target_->FillEllipse(D2D1::Ellipse(p(0.0f, 0.20f), unit * 0.035f, unit * 0.035f), brush);
             break;
 
-        case SettingsPower: {
-            render_target_->DrawLine(p(0.0f, -0.40f), p(0.0f, 0.02f), brush, stroke + 0.35f);
-            constexpr float pi = 3.14159265f;
-            D2D1_POINT_2F previous = p(-0.226f, -0.226f);
-            for (int index = 1; index <= 18; ++index) {
-                const float angle = (225.0f - 270.0f * static_cast<float>(index) / 18.0f) * pi / 180.0f;
-                const D2D1_POINT_2F next = p(std::cos(angle) * 0.32f, std::sin(angle) * 0.32f);
-                render_target_->DrawLine(previous, next, brush, stroke);
-                previous = next;
-            }
-            break;
-        }
-        case SettingsBits:
-            render_target_->DrawText(L"1010", 4, format_status_, r(-0.36f, -0.31f, 0.36f, -0.02f), brush);
-            render_target_->DrawText(L"0101", 4, format_status_, r(-0.36f, 0.05f, 0.36f, 0.34f), brush);
-            break;
-        case SettingsEyeOff:
-            render_target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), unit * 0.34f, unit * 0.20f), brush, stroke);
-            render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), unit * 0.07f, unit * 0.07f), brush);
-            render_target_->DrawLine(p(-0.39f, -0.39f), p(0.39f, 0.39f), brush, stroke + 0.35f);
+        case SettingsKey:
+            render_target_->DrawEllipse(D2D1::Ellipse(p(.16f,-.16f),unit*.21f,unit*.21f),brush,stroke);
+            render_target_->DrawLine(p(.01f,-.01f),p(-.36f,.36f),brush,stroke);
+            render_target_->DrawLine(p(-.30f,.30f),p(-.21f,.39f),brush,stroke);
+            render_target_->DrawLine(p(-.20f,.20f),p(-.13f,.27f),brush,stroke);
             break;
         case SettingsMonitor:
             render_target_->DrawRoundedRectangle(D2D1::RoundedRect(r(-0.36f, -0.31f, 0.36f, 0.18f), unit * 0.06f, unit * 0.06f), brush, stroke);
             render_target_->DrawLine(p(0.0f, 0.18f), p(0.0f, 0.33f), brush, stroke);
             render_target_->DrawLine(p(-0.18f, 0.33f), p(0.18f, 0.33f), brush, stroke);
             break;
-        case SettingsChip:
-            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(r(-0.24f, -0.24f, 0.24f, 0.24f), unit * 0.04f, unit * 0.04f), brush, stroke);
-            render_target_->DrawRectangle(r(-0.11f, -0.11f, 0.11f, 0.11f), brush, stroke);
-            for (float offset : { -0.18f, 0.0f, 0.18f }) {
-                render_target_->DrawLine(p(offset, -0.37f), p(offset, -0.24f), brush, stroke);
-                render_target_->DrawLine(p(offset, 0.24f), p(offset, 0.37f), brush, stroke);
-                render_target_->DrawLine(p(-0.37f, offset), p(-0.24f, offset), brush, stroke);
-                render_target_->DrawLine(p(0.24f, offset), p(0.37f, offset), brush, stroke);
-            }
-            break;
-        case SettingsMemory:
-            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(r(-0.37f, -0.23f, 0.37f, 0.23f), unit * 0.04f, unit * 0.04f), brush, stroke);
-            render_target_->DrawRectangle(r(-0.21f, -0.08f, -0.05f, 0.08f), brush, stroke);
-            render_target_->DrawRectangle(r(0.05f, -0.08f, 0.21f, 0.08f), brush, stroke);
-            break;
-        case SettingsPin:
-            // A centered thumbtack reads clearly at the compact 18px size.
-            // The former diagonal mark looked more like a stray slash than
-            // an "always on top" control.
-            render_target_->DrawRoundedRectangle(
-                D2D1::RoundedRect(r(-0.24f, -0.35f, 0.24f, -0.20f), unit * 0.05f, unit * 0.05f),
-                brush,
-                stroke
-            );
-            render_target_->DrawLine(p(-0.15f, -0.20f), p(-0.25f, 0.08f), brush, stroke);
-            render_target_->DrawLine(p(0.15f, -0.20f), p(0.25f, 0.08f), brush, stroke);
-            render_target_->DrawLine(p(-0.25f, 0.08f), p(0.25f, 0.08f), brush, stroke);
-            render_target_->DrawLine(p(0.0f, 0.08f), p(0.0f, 0.38f), brush, stroke);
-            break;
-        case SettingsLock:
-            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(r(-0.28f, -0.02f, 0.28f, 0.32f), unit * 0.06f, unit * 0.06f), brush, stroke);
-            render_target_->DrawLine(p(-0.19f, -0.02f), p(-0.19f, -0.18f), brush, stroke);
-            render_target_->DrawLine(p(-0.19f, -0.18f), p(0.0f, -0.31f), brush, stroke);
-            render_target_->DrawLine(p(0.0f, -0.31f), p(0.19f, -0.18f), brush, stroke);
-            render_target_->DrawLine(p(0.19f, -0.18f), p(0.19f, -0.02f), brush, stroke);
-            break;
-        case SettingsMouse:
-            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(r(-0.23f, -0.36f, 0.23f, 0.36f), unit * 0.18f, unit * 0.18f), brush, stroke);
-            render_target_->DrawLine(p(0.0f, -0.31f), p(0.0f, -0.06f), brush, stroke);
-            break;
-        case SettingsTraffic:
-            render_target_->DrawLine(p(-0.37f, 0.25f), p(-0.08f, -0.04f), brush, stroke);
-            render_target_->DrawLine(p(-0.08f, -0.04f), p(0.10f, 0.12f), brush, stroke);
-            render_target_->DrawLine(p(0.10f, 0.12f), p(0.37f, -0.32f), brush, stroke);
-            render_target_->DrawLine(p(0.16f, -0.32f), p(0.37f, -0.32f), brush, stroke);
-            render_target_->DrawLine(p(0.37f, -0.32f), p(0.37f, -0.11f), brush, stroke);
-            break;
-        case SettingsThermometer:
-            render_target_->DrawLine(p(0.0f, -0.34f), p(0.0f, 0.17f), brush, stroke + 0.25f);
-            render_target_->DrawEllipse(D2D1::Ellipse(p(0.0f, 0.25f), unit * 0.16f, unit * 0.16f), brush, stroke);
-            break;
-        case SettingsGpu:
-            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(r(-0.37f, -0.25f, 0.37f, 0.25f), unit * 0.04f, unit * 0.04f), brush, stroke);
-            render_target_->DrawEllipse(D2D1::Ellipse(p(-0.10f, 0.0f), unit * 0.12f, unit * 0.12f), brush, stroke);
-            render_target_->DrawLine(p(0.18f, -0.11f), p(0.18f, 0.11f), brush, stroke);
-            break;
-        case SettingsDisk:
-            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(r(-0.32f, -0.34f, 0.32f, 0.34f), unit * 0.05f, unit * 0.05f), brush, stroke);
-            render_target_->DrawEllipse(D2D1::Ellipse(p(0.0f, -0.07f), unit * 0.13f, unit * 0.13f), brush, stroke);
-            render_target_->DrawLine(p(-0.18f, 0.20f), p(0.18f, 0.20f), brush, stroke);
-            break;
-        case SettingsBoard:
-            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(r(-0.32f, -0.32f, 0.32f, 0.32f), unit * 0.04f, unit * 0.04f), brush, stroke);
-            render_target_->DrawRectangle(r(-0.18f, -0.18f, -0.03f, -0.03f), brush, stroke);
-            render_target_->DrawRectangle(r(0.04f, -0.18f, 0.19f, -0.03f), brush, stroke);
-            render_target_->DrawRectangle(r(-0.18f, 0.04f, -0.03f, 0.19f), brush, stroke);
-            render_target_->DrawRectangle(r(0.04f, 0.04f, 0.19f, 0.19f), brush, stroke);
-            break;
-        case SettingsInfo:
-            render_target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), unit * 0.32f, unit * 0.32f), brush, stroke);
-            render_target_->DrawText(L"i", 1, format_body_bold_, r(-0.12f, -0.25f, 0.12f, 0.29f), brush);
-            break;
         }
     };
-
-    const wchar_t* navigation_labels[] = { L"General", L"Widgets", L"Warnings", L"Floating" };
-    const SettingsSymbol navigation_icons[] = { SettingsGear, SettingsGrid, SettingsWarning, SettingsMonitor };
-    ID2D1SolidColorBrush* selected_nav_text = nullptr;
-    const D2D1_COLOR_F selected_nav_color = effective_theme_ == ThemeMode::Light
-        ? D2D1::ColorF(1.0f, 1.0f, 1.0f)
-        : D2D1::ColorF(0.0f, 0.0f, 0.0f);
-    render_target_->CreateSolidColorBrush(selected_nav_color, &selected_nav_text);
-    for (int section = 0; section < 4; ++section) {
-        const float row_top = nav_top + static_cast<float>(section) * 52.0f;
-        const D2D1_RECT_F row = D2D1::RectF(nav_left, row_top, nav_right, row_top + 44.0f);
-        const bool selected = settings_section_ == section;
-        if (selected) {
-            render_target_->FillRoundedRectangle(D2D1::RoundedRect(row, 10.0f, 10.0f), brush_text_primary_);
-        } else if (mouse_x_ >= row.left && mouse_x_ <= row.right && mouse_y_ >= row.top && mouse_y_ <= row.bottom) {
-            render_target_->FillRoundedRectangle(D2D1::RoundedRect(row, 10.0f, 10.0f), brush_hover_);
+    const wchar_t* labels[] = {L"General", L"Taskbar", L"Alerts", L"Floating", L"License"};
+    const wchar_t* titles[] = {L"General", L"Taskbar widget", L"Alerts", L"Floating widget", L"License"};
+    const wchar_t* notes[] = {
+        L"Set your startup, data and theme preferences.",
+        L"Choose what appears next to the system tray.",
+        L"Set limits for daily traffic, memory and device temperatures.",
+        L"Customize the monitor that sits on your desktop.",
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+        license_.Activated() ? L"Your Watchman Premium access on this PC." : L"Check your free trial or activate Premium."
+#else
+        L"Preview only. No real payments or emails."
+#endif
+    };
+    const wchar_t* short_notes[] = {L"Startup, data usage and theme.", L"Readings beside the system tray.",
+        L"Usage and temperature warnings.", L"Your desktop monitor.",
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+        license_.Activated() ? L"Premium access on this PC." : L"Trial and activation on this PC."
+#else
+        L"Demo only. No charges or emails."
+#endif
+    };
+    const bool slim = m.navigation_width < 100;
+    ui.Text(RectF(mx + (slim ? 9 : 22), my + 181, rail - 6, my + 211),
+        L"Widgets", ui.note_format, ui.muted);
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    ui.Text(RectF(mx + (slim ? 9 : 22), my + 319, rail - 6, my + 349),
+        L"Access", ui.note_format, ui.muted);
+#endif
+    for (int i : navigation) {
+        const auto r = m.Navigation(i);
+        const bool current = settings_section_ == i;
+        if (current || ui.Hot(r)) ui.Fill(r, current ? ui.ink : ui.hover, 15);
+        const auto color = current ? ui.inverse : ui.Hot(r) ? ui.ink : ui.muted;
+        if (!slim) {
+            draw_settings_symbol(static_cast<SettingsSymbol>(i), RectF(r.left + 10, r.top + 10, r.left + 32, r.top + 32), ui.Color(color));
         }
-        draw_settings_symbol(
-            navigation_icons[section],
-            D2D1::RectF(row.left + 10.0f, row.top + 10.0f, row.left + 30.0f, row.top + 30.0f),
-            selected ? selected_nav_text : brush_text_secondary_
-        );
-        render_target_->DrawText(
-            navigation_labels[section],
-            static_cast<UINT32>(wcslen(navigation_labels[section])),
-            format_sidebar_,
-            D2D1::RectF(row.left + 39.0f, row.top, row.right - 7.0f, row.bottom),
-            selected ? selected_nav_text : brush_text_secondary_
-        );
+        ui.Text(RectF(r.left + (slim ? 0 : 39), r.top, r.right, r.bottom), labels[i],
+            slim ? ui.note_format : ui.bold, color, slim ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
     }
-    selected_nav_text->Release();
+    ui.Text(RectF(left, my + 75, right, my + 111), titles[settings_section_], format_dashboard_value_, ui.ink);
+    ui.Text(RectF(left, my + 110, right, my + 134), (narrow ? short_notes : notes)[settings_section_], ui.choice, ui.muted);
 
-    const auto draw_page_title = [&](const wchar_t* title, const wchar_t* subtitle) {
-        render_target_->DrawText(
-            title, static_cast<UINT32>(wcslen(title)), format_dashboard_value_,
-            D2D1::RectF(content_left, my + 84.0f, content_right, my + 114.0f), brush_text_primary_
-        );
-        render_target_->DrawText(
-            subtitle, static_cast<UINT32>(wcslen(subtitle)), format_dashboard_note_,
-            D2D1::RectF(content_left, my + 118.0f, content_right, my + 140.0f), brush_text_secondary_
-        );
+    const auto numeric = [&](Rect r, const std::wstring& value, SettingsNumericField field) {
+        const bool active = IsSettingsNumericInputActive(field);
+        const bool selected = active && settings_numeric_select_all_;
+        ui.Fill(r, selected ? ui.hover : ui.field);
+        ui.Stroke(r, active || ui.Hot(r) ? ui.accent : ui.field_edge, 7, active ? 1.6f : 1);
+        const auto shown = active ? settings_numeric_text_ + (selected ? L"" : L"|") : value;
+        ui.Text(r, shown, ui.choice, ui.ink, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
-    const auto draw_section_label = [&](const wchar_t* label, float top) {
-        render_target_->DrawText(
-            label, static_cast<UINT32>(wcslen(label)), format_body_bold_,
-            D2D1::RectF(content_left + 20.0f, top, content_right - 20.0f, top + 20.0f), brush_text_primary_
-        );
+    const auto set_scroll = [&](float maximum) {
+        settings_scroll_max_ = maximum;
+        settings_scroll_offset_ = std::clamp(settings_scroll_offset_, 0.f, maximum);
     };
-    const auto draw_toggle = [&](float top, const wchar_t* title, const wchar_t* detail, bool enabled) {
-        const D2D1_RECT_F track = D2D1::RectF(content_right - 32.0f, top + 5.0f, content_right, top + 21.0f);
-        const D2D1_ROUNDED_RECT track_round = D2D1::RoundedRect(track, 8.0f, 8.0f);
-        render_target_->FillRoundedRectangle(track_round, enabled ? brush_accent_dl_ : brush_card_border_);
-        const float thumb_x = enabled ? track.right - 8.0f : track.left + 8.0f;
-        render_target_->FillEllipse(
-            D2D1::Ellipse(D2D1::Point2F(thumb_x, top + 13.0f), 5.0f, 5.0f),
-            brush_background_
-        );
-        render_target_->DrawText(
-            title, static_cast<UINT32>(wcslen(title)), format_body_bold_,
-            D2D1::RectF(content_left, top - 1.0f, track.left - 10.0f, top + 18.0f), brush_text_primary_
-        );
-        render_target_->DrawText(
-            detail, static_cast<UINT32>(wcslen(detail)), format_status_,
-            D2D1::RectF(content_left, top + 19.0f, content_right, top + 36.0f), brush_text_secondary_
-        );
-    };
-    const auto draw_adapter_row = [&](float top) {
-        const D2D1_RECT_F row = D2D1::RectF(content_left + 20.0f, top, content_right - 20.0f, top + 38.0f);
-        const D2D1_ROUNDED_RECT round = D2D1::RoundedRect(row, 10.0f, 10.0f);
-        render_target_->FillRoundedRectangle(round, brush_popup_bg_);
-        render_target_->DrawRoundedRectangle(round, brush_chart_grid_, 1.0f);
-        const std::wstring selection = GetNetworkAdapterSelectionLabel();
-        // Vertically centre text and chevron inside the 38px dropdown
-        render_target_->DrawText(
-            selection.c_str(), static_cast<UINT32>(selection.size()), format_body_,
-            D2D1::RectF(row.left + 12.0f, row.top + 9.0f, row.right - 30.0f, row.bottom), brush_text_primary_
-        );
-        DrawVectorIcon(
-            render_target_,
-            VectorIcon::ChevronDown,
-            D2D1::RectF(row.right - 22.0f, row.top + 10.0f, row.right - 6.0f, row.bottom - 8.0f),
-            brush_text_primary_,
-            1.2f
-        );
-    };
-
-    // Settings are deliberately drawn from a draft. The running monitor does
-    // not change until the user commits the complete set with Save.
-    {
-        const PreferencesDraft& draft = preferences_draft_;
-        const float footer_top = my + mh - 58.0f;
-        // ── Layout grid constants ──────────────────────────────────────
-        // Every card, label, control, and divider snaps to this grid so
-        // the interface feels balanced at any window size.
-        const float kPad = 20.0f;          // Uniform card internal padding
-        const float kCardRadius = 16.0f;   // Card corner radius
-        const float kCtrlRadius = 10.0f;   // Input/dropdown corner radius
-        const float kCardGap = 12.0f;      // Vertical gap between cards
-        const float kToggleW = 40.0f;      // Toggle track width
-        const float kToggleH = 22.0f;      // Toggle track height
-        const float kThumbR = 7.0f;        // Toggle thumb radius
-        const float kIconGap = 14.0f;      // Gap between icon and text column
-        const float kToggleGap = 14.0f;    // Gap between text column and toggle
-
-        const auto draw_group_card = [&](const D2D1_RECT_F& rect) {
-            const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(rect, kCardRadius, kCardRadius);
-            render_target_->FillRoundedRectangle(rounded, brush_popup_bg_);
-            render_target_->DrawRoundedRectangle(rounded, brush_chart_grid_, 1.0f);
-        };
-        const auto draw_group_divider = [&](float y) {
-            render_target_->DrawLine(
-                D2D1::Point2F(content_left + kPad, y),
-                D2D1::Point2F(content_right - kPad, y),
-                brush_picker_month_border_,
-                1.0f
-            );
-        };
-        const auto draw_compact_toggle = [&](float top, const wchar_t* title, const wchar_t* detail, bool enabled,
-                                             int symbol, bool large_icon) {
-            // Three-column layout: [icon] [title+detail] [toggle]
-            // All measurements anchored to kPad from card edges.
-            const float icon_size = symbol >= 0 ? (large_icon ? 34.0f : 24.0f) : 0.0f;
-            const float icon_left = content_left + kPad;
-            const float text_left = icon_size > 0.0f ? icon_left + icon_size + kIconGap : content_left + kPad;
-            // Toggle – fixed X, never shifts regardless of text length
-            const float toggle_right = content_right - kPad;
-            const float toggle_left = toggle_right - kToggleW;
-            const float toggle_cy = top + 16.0f; // vertical center (+2px down)
-            const float text_right = toggle_left - kToggleGap;
-            // Icon (vertically centred in row)
-            if (icon_size > 0.0f) {
-                const D2D1_RECT_F icon_rect = D2D1::RectF(icon_left, top - 1.0f, icon_left + icon_size, top - 1.0f + icon_size);
-                const D2D1_ROUNDED_RECT icon_round = D2D1::RoundedRect(icon_rect, 8.0f, 8.0f);
-                render_target_->FillRoundedRectangle(icon_round, brush_popup_bg_);
-                render_target_->DrawRoundedRectangle(icon_round, brush_chart_grid_, 1.0f);
-                // Draw the symbol directly in the icon_rect (glyph handles its own size)
-                draw_settings_symbol(static_cast<SettingsSymbol>(symbol), icon_rect, brush_text_primary_);
+    render_target_->PushAxisAlignedClip(RectF(left - 3, m.Top(), right + 3, m.Bottom()), D2D1_ANTIALIAS_MODE_ALIASED);
+    render_target_->SetTransform(D2D1::Matrix3x2F::Translation(0, static_cast<float>(page_translation_y_)));
+    ui.mouse_y = mouse_client_y_ >= m.Top() && mouse_client_y_ < m.Bottom()
+        ? mouse_client_y_ - page_translation_y_ : -10000;
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    if (settings_section_ == license) {
+        const float progress = license_motion_.Progress();
+        const auto view = license_.Content();
+        const auto layout = WatchmanLicense::Arrange(m,license_,view,settings_scroll_offset_);
+        set_scroll(layout.maximum);
+        float checking = -1.f;
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+        if (license_.Busy()) {
+            checking = animate_navigation_ ? .5f - .5f * std::cos((now % 1600) * (6.2831853f / 1600.f)) : .5f;
+        }
+#endif
+        WatchmanLicense::Draw(ui,license_,view,layout,format_dashboard_value_,titlebar_logo_bitmap_,license_focus_,progress,checking);
+    } else
+#endif
+    if (settings_section_ == general) {
+        // Keep the picker reachable when a previously pinned GPU is unplugged.
+        show_gpu_picker_ = dash_snap.gpu.devices.size() > 1 || !d.gpu_id.empty() || !monitored_gpu_id_.empty();
+        const auto g = GetGeneral(m, settings_scroll_offset_, show_gpu_picker_);
+        set_scroll(g.scroll_max);
+        ui.Card(g.behavior, L"Preferences");
+        ui.Toggle(g.startup, L"Start with Windows", d.autostart_enabled);
+        ui.Divider(g.startup);
+        ui.Toggle(g.units, L"Show speeds in bits", d.use_bits_per_second, L"Use Mbps instead of MB/s");
+        ui.Divider(g.units);
+        ui.Toggle(g.gauges, L"Show hardware gauges", d.hide_hardware_gauges, nullptr, true);
+        if (show_gpu_picker_) {
+            ui.Divider(g.gauges);
+            const auto* pinned = dash_snap.gpu.Find(d.gpu_id);
+            ui.Text(Row(g.behavior, 198, 30), L"Monitored GPU", ui.body, ui.ink);
+            ui.Picker(g.gpu, d.gpu_id.empty() ? L"Automatic - most active GPU" :
+                (pinned ? pinned->DisplayName() : L"GPU unavailable - using Auto"));
+        }
+        ui.Card(g.network, L"Data usage");
+        ui.Text(RectF(g.limit.left, g.limit.top, g.limit.right - 103, g.limit.top + 25),
+            narrow ? L"Monthly limit (GiB)" : L"Monthly data limit (GiB)", ui.body, ui.ink);
+        ui.Text(RectF(g.limit.left, g.limit.top + 22, g.limit.right - 103, g.limit.bottom), L"Enter 0 for no limit", ui.note_format, ui.muted);
+        numeric(RectF(g.limit.right - 96, g.limit.top + 6, g.limit.right, g.limit.bottom - 6),
+            LimitInGiB(d.monthly_data_limit_bytes), SettingsNumericField::MonthlyDataLimit);
+        ui.Text(Row(g.network, 96, 30), L"Network adapter", ui.body, ui.ink);
+        ui.Picker(g.adapter, GetNetworkAdapterSelectionLabel());
+        ui.Card(g.appearance, L"App theme");
+        for (int i = 0; i < ThemePickerLayout::option_count; ++i) {
+            const auto choice = rect(g.theme.options[i].bounds);
+            const bool selected = static_cast<int>(d.theme) == i;
+            if (choice.right - choice.left < 88 || i == static_cast<int>(ThemeMode::System)) {
+                ui.Button(choice, ThemePickerLayout::labels[i], selected);
+                continue;
             }
-            // Toggle switch – fixed position
-            const D2D1_RECT_F track = D2D1::RectF(toggle_left, toggle_cy - kToggleH * 0.5f, toggle_right, toggle_cy + kToggleH * 0.5f);
-            if (enabled) {
-                render_target_->FillRoundedRectangle(D2D1::RoundedRect(track, 11.0f, 11.0f), brush_accent_dl_);
-            } else {
-                render_target_->DrawRoundedRectangle(D2D1::RoundedRect(track, 11.0f, 11.0f), brush_card_border_, 1.5f);
+            ui.Button(choice, L"", selected);
+            const float cx = (choice.left + choice.right) * .5f, cy = (choice.top + choice.bottom) * .5f;
+            const auto color = selected ? ui.inverse : ui.ink;
+            DrawVectorIcon(render_target_, i == static_cast<int>(ThemeMode::Light) ? VectorIcon::Sun : VectorIcon::Moon,
+                RectF(cx - 27, cy - 7, cx - 13, cy + 7), ui.Color(color), 1.25f);
+            ui.Text(RectF(choice.left + 19, choice.top, choice.right, choice.bottom),
+                ThemePickerLayout::labels[i], ui.choice, color, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        ui.Text(rect(g.theme.note), ThemePickerLayout::auto_note, ui.note_format, ui.muted);
+    } else if (settings_section_ == alerts) {
+        const auto& temperatures = dash_snap.temperatures;
+        const auto& cpu = temperatures.readings[static_cast<size_t>(WatchmanSensors::Kind::Cpu)];
+        const auto sampled_at = GetTickCount64();
+        settings_cpu_unavailable_ = !WatchmanSensors::Fresh(cpu, sampled_at);
+        settings_cpu_provider_connected_ = temperatures.provider_connected;
+        if (!settings_cpu_unavailable_) settings_cpu_setup_open_ = false;
+        const auto full = GetMeasuredWarningsLayout(left, right, my);
+        set_scroll(std::max(0.f, full.info_bot + 4 - m.Bottom()));
+        const auto w = GetMeasuredWarningsLayout(left, right, my, settings_scroll_offset_);
+        const auto rules = d.Rules();
+        const Rect master = RectF(left, w.alert_top, right, w.alert_bot);
+        ui.Card(master);
+        ui.Toggle(Row(master, 6, 60), L"Windows notifications", d.alerts_enabled,
+            d.alerts_enabled ? L"Updates and warnings" : L"All notifications are off");
+        ui.Text(RectF(left, w.section_label - 5, right, w.threshold_top - 5), L"Warning thresholds", ui.bold, ui.ink);
+        ui.Card(RectF(left, w.threshold_top, right, w.threshold_bot));
+        for (int i = 0; i < w.rule_count; ++i) {
+            const auto& rule = rules[i];
+            const float y = w.row[i], input = y + w.input_offset;
+            const float end = w.compact ? w.input_left - 6 : w.toggle_left - 6;
+            const float top = y + (w.compact ? 9 : 0);
+            ui.Text(RectF(left + w.pad, top, end, top + 24), rule.label, ui.choice, ui.ink);
+            std::wstring note = i == 0 ? L"Upload and download" : (i == 1 ? L"Installed RAM in use" :
+                WatchmanSensors::Format(temperatures.readings[static_cast<size_t>(i - 2)], sampled_at));
+            if (i == 3 && dash_snap.gpu.devices.size() > 1) note += L" (hottest GPU)";
+            ui.Text(RectF(left + w.pad, top + 22, end, top + 42), note, ui.note_format, ui.muted);
+            if (i == WarningsSettingsText::cpu_rule && settings_cpu_unavailable_) {
+                const float link_top = w.CpuSetupLinkTop(), link_left = w.CpuSetupLinkLeft();
+                const auto link = RectF(link_left, link_top, link_left + 62, link_top + 20);
+                const auto color = dark ? ui.accent : D2D1::ColorF(0x2056A2);
+                if (ui.Hot(link)) ui.Fill(link, ui.hover, 4);
+                ui.Text(link, settings_cpu_setup_open_ ? L"Hide setup" : L"Setup", ui.note_format, color);
+                ui.Line(link.left, link.bottom - 3, link.left + (settings_cpu_setup_open_ ? 57 : 29), link.bottom - 3, color);
             }
-            render_target_->FillEllipse(
-                D2D1::Ellipse(D2D1::Point2F(enabled ? track.right - 11.0f : track.left + 11.0f, toggle_cy), kThumbR, kThumbR),
-                enabled ? brush_background_ : brush_card_border_
-            );
-            // Title + description (+2px down)
-            render_target_->DrawText(title, static_cast<UINT32>(wcslen(title)), format_body_bold_,
-                D2D1::RectF(text_left, top + 1.0f, text_right, top + 20.0f), brush_text_primary_);
-            if (detail && detail[0]) {
-                render_target_->DrawText(detail, static_cast<UINT32>(wcslen(detail)), format_dashboard_note_,
-                    D2D1::RectF(text_left, top + 20.0f, text_right, top + 38.0f), brush_text_secondary_);
-            }
-        };
-        const auto draw_value_box = [&](const D2D1_RECT_F& rect, const std::wstring& value,
-                                        SettingsNumericField field = SettingsNumericField::None) {
-            const bool editing = field != SettingsNumericField::None && IsSettingsNumericInputActive(field);
-            const D2D1_ROUNDED_RECT round = D2D1::RoundedRect(rect, kCtrlRadius, kCtrlRadius);
-            render_target_->FillRoundedRectangle(round, brush_popup_bg_);
-            render_target_->DrawRoundedRectangle(round, editing ? brush_accent_dl_ : brush_chart_grid_, editing ? 1.5f : 1.0f);
-
-            const std::wstring& display_value = editing ? settings_numeric_text_ : value;
-            const float text_left = rect.left + 12.0f;
-            render_target_->DrawText(
-                display_value.c_str(), static_cast<UINT32>(display_value.size()), format_body_,
-                D2D1::RectF(text_left, rect.top + 7.0f, rect.right - 8.0f, rect.bottom), brush_text_primary_
-            );
-
-            if (editing) {
-                float caret_x = text_left;
-                IDWriteTextLayout* text_layout = nullptr;
-                if (dwrite_factory_ && SUCCEEDED(dwrite_factory_->CreateTextLayout(
-                        display_value.c_str(), static_cast<UINT32>(display_value.size()), format_body_,
-                        std::max(1.0f, rect.right - text_left - 8.0f), std::max(1.0f, rect.bottom - rect.top),
-                        &text_layout))) {
-                    DWRITE_TEXT_METRICS metrics{};
-                    if (SUCCEEDED(text_layout->GetMetrics(&metrics))) {
-                        caret_x += metrics.widthIncludingTrailingWhitespace;
-                    }
-                    text_layout->Release();
-                }
-                caret_x = std::min(caret_x, rect.right - 8.0f);
-                render_target_->DrawLine(
-                    D2D1::Point2F(caret_x, rect.top + 7.0f),
-                    D2D1::Point2F(caret_x, rect.bottom - 7.0f),
-                    brush_text_primary_,
-                    1.0f
-                );
-            }
-        };
-        const auto draw_button = [&](const D2D1_RECT_F& rect, const wchar_t* label, bool enabled, bool primary) {
-            const D2D1_ROUNDED_RECT round = D2D1::RoundedRect(rect, 8.0f, 8.0f);
-            if (enabled && primary) {
-                render_target_->FillRoundedRectangle(round, brush_text_primary_);
-            } else {
-                render_target_->FillRoundedRectangle(round, brush_popup_bg_);
-                render_target_->DrawRoundedRectangle(round, brush_chart_grid_, 1.0f);
-            }
-            render_target_->DrawText(label, static_cast<UINT32>(wcslen(label)), format_limit_button_, rect,
-                enabled ? (primary ? brush_active_text_ : brush_text_primary_) : brush_text_secondary_);
-        };
-        if (settings_section_ == 0) {
-            draw_page_title(L"General", L"Startup, appearance and monitoring.");
-
-            // Scroll only the cards; keep the page heading and Save controls fixed.
-            settings_general_scroll_offset_ = std::clamp(settings_general_scroll_offset_, 0.0f, settings_general_scroll_max_);
-            render_target_->PushAxisAlignedClip(
-                D2D1::RectF(content_left - 2.0f, my + 146.0f, content_right + 2.0f, footer_top - 14.0f),
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-
-            // ── Startup card ──────────────────────────────────────────
-            const float c0_top = my - settings_general_scroll_offset_ + 148.0f;
-            const float c0_label = c0_top + 14.0f;
-            const float c0_r1 = c0_label + 24.0f;
-            const float c0_d1 = c0_r1 + 50.0f;
-            const float c0_r2 = c0_d1 + 4.0f;
-            const float c0_d2 = c0_r2 + 50.0f;
-            const float c0_r3 = c0_d2 + 4.0f;
-            const float c0_bot = c0_r3 + 50.0f + 10.0f;
-            draw_group_card(D2D1::RectF(content_left, c0_top, content_right, c0_bot));
-            draw_section_label(L"Startup", c0_label);
-            draw_compact_toggle(c0_r1, L"Run on Windows startup", L"Start quietly in the tray\nafter you sign in.",
-                draft.autostart_enabled, SettingsPower, true);
-            draw_group_divider(c0_d1);
-            draw_compact_toggle(c0_r2, L"Use bits/s instead of bytes/s", L"Applies to the app and both widgets.",
-                draft.use_bits_per_second, SettingsBits, true);
-            draw_group_divider(c0_d2);
-            draw_compact_toggle(c0_r3, L"Hide hardware gauges", L"Hide CPU, memory and GPU cards.",
-                draft.hide_hardware_gauges, SettingsEyeOff, true);
-
-            // ── Monthly Data Limit card ───────────────────────────────
-            const float c1_top = c0_bot + kCardGap;
-            const float c1_label = c1_top + 14.0f;
-            const float c1_input_top = c1_label + 22.0f;
-            const float c1_input_bot = c1_input_top + 32.0f;
-            const float c1_bot = c1_input_bot + 12.0f;
-            draw_group_card(D2D1::RectF(content_left, c1_top, content_right, c1_bot));
-            draw_section_label(L"Monthly Data Limit", c1_label);
-            const D2D1_RECT_F limit_rect = D2D1::RectF(content_left + kPad, c1_input_top, content_right - kPad, c1_input_bot);
-            const uint64_t gibibyte = 1024ULL * 1024ULL * 1024ULL;
-            const std::wstring limit_value = draft.monthly_data_limit_bytes == 0
-                ? L"0 = no limit"
-                : std::to_wstring(draft.monthly_data_limit_bytes / gibibyte) + L" GB";
-            draw_value_box(limit_rect, limit_value, SettingsNumericField::MonthlyDataLimit);
-
-            // ── Theme Mode card ───────────────────────────────────────
-            const float c2_top = c1_bot + kCardGap;
-            const auto theme_picker = ThemePickerLayout::Get(content_left, content_right, c2_top);
-            const float c2_bot = theme_picker.bottom;
-            draw_group_card(D2D1::RectF(content_left, c2_top, content_right, c2_bot));
-            draw_section_label(L"Theme Mode", c2_top + 14.0f);
-            static_assert(ThemePickerLayout::option_count == UIStyle::theme_count, "Theme choices and persisted IDs must match");
-            for (int i = 0; i < UIStyle::theme_count; ++i) {
-                const auto& option = theme_picker.options[static_cast<size_t>(i)];
-                const auto& bounds = option.bounds;
-                const auto& text = option.text;
-                const D2D1_RECT_F choice = D2D1::RectF(bounds.left, bounds.top, bounds.right, bounds.bottom);
-                const bool selected = static_cast<int>(draft.theme) == i;
-                const bool hovered = IsPointInside(choice, mouse_x_, mouse_y_);
-                if (selected || hovered) render_target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(choice, 9.0f, 9.0f), selected ? brush_active_ : brush_hover_);
-                render_target_->DrawRoundedRectangle(D2D1::RoundedRect(choice, 9.0f, 9.0f),
-                    selected ? brush_accent_dl_ : brush_chart_grid_, 1.0f);
-                const auto center = D2D1::Point2F(option.radio_x, option.radio_y);
-                render_target_->DrawEllipse(D2D1::Ellipse(center, 6.0f, 6.0f),
-                    selected ? brush_accent_dl_ : brush_text_secondary_, 1.25f);
-                if (selected) render_target_->FillEllipse(D2D1::Ellipse(center, 3.0f, 3.0f), brush_accent_dl_);
-                const wchar_t* label = ThemePickerLayout::labels[i];
-                render_target_->DrawText(label, static_cast<UINT32>(wcslen(label)), format_theme_choice_,
-                    D2D1::RectF(text.left, text.top, text.right, text.bottom), brush_text_primary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
-            const auto& theme_note = theme_picker.note;
-            render_target_->DrawText(ThemePickerLayout::auto_note, static_cast<UINT32>(wcslen(ThemePickerLayout::auto_note)),
-                format_dashboard_note_, D2D1::RectF(theme_note.left, theme_note.top, theme_note.right, theme_note.bottom),
-                brush_text_secondary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-
-            // ── Monitoring Adapter card ───────────────────────────────
-            const float c3_top = c2_bot + kCardGap;
-            const float c3_label = c3_top + 14.0f;
-            const float c3_dropdown = c3_label + 24.0f;
-            const float c3_helper = c3_dropdown + 42.0f;
-            const float c3_bot = c3_helper + 18.0f + 8.0f;
-            draw_group_card(D2D1::RectF(content_left, c3_top, content_right, c3_bot));
-            draw_section_label(L"Monitoring Adapter", c3_label);
-            draw_adapter_row(c3_dropdown);
-            render_target_->DrawText(L"Auto follows the Windows default connection.",
-                static_cast<UINT32>(wcslen(L"Auto follows the Windows default connection.")), format_dashboard_note_,
-                D2D1::RectF(content_left + kPad, c3_helper, content_right - kPad, c3_helper + 18.0f), brush_text_secondary_);
-            render_target_->PopAxisAlignedClip();
-            settings_general_scroll_max_ = std::max(0.0f,
-                c3_bot + settings_general_scroll_offset_ - (footer_top - 14.0f));
-            if (settings_general_scroll_max_ > 0.0f) {
-                const float track_top = my + 150.0f, track_bottom = footer_top - 18.0f;
-                const float track_height = std::max(1.0f, track_bottom - track_top);
-                const float thumb_height = std::max(24.0f, track_height * track_height / (track_height + settings_general_scroll_max_));
-                const float thumb_top = track_top + (track_height - thumb_height) * settings_general_scroll_offset_ / settings_general_scroll_max_;
-                render_target_->FillRoundedRectangle(D2D1::RoundedRect(
-                    D2D1::RectF(mx + mw - 10.0f, thumb_top, mx + mw - 7.0f, thumb_top + thumb_height), 1.5f, 1.5f), brush_text_secondary_);
-            }
-        } else if (settings_section_ == 1) {
-            // The page scrolls inside the fixed dialog body. Sidebar, modal
-            // header, and footer remain still so the dialog never feels like
-            // one cramped scrolling sheet.
-            const float widgets_content_left = mx + layout.navigation_width + 20.0f;
-            const float widgets_content_right = mx + mw - 18.0f;
-            const float widgets_view_top = my + 76.0f;
-            const float widgets_view_bottom = footer_top - 14.0f;
-            const WidgetsSettingsLayout unscrolled = GetWidgetsSettingsLayout(
-                widgets_content_left, widgets_content_right, my
-            );
-            settings_widgets_scroll_max_ = std::max(0.0f, unscrolled.fl_bot - widgets_view_bottom);
-            settings_widgets_scroll_offset_ = std::clamp(
-                settings_widgets_scroll_offset_, 0.0f, settings_widgets_scroll_max_
-            );
-            const WidgetsSettingsLayout w = GetWidgetsSettingsLayout(
-                widgets_content_left,
-                widgets_content_right,
-                my - settings_widgets_scroll_offset_
-            );
-
-            // Keep helper text secondary, but visible enough to scan in the
-            // compact dialog without squinting.
-            ID2D1SolidColorBrush* widgets_desc = nullptr;
-            ID2D1SolidColorBrush* widgets_div = nullptr;
-            {
-                D2D1_COLOR_F desc = palette_.TextSecondary;
-                desc.a = (effective_theme_ == ThemeMode::Light) ? 0.90f : 0.82f;
-                render_target_->CreateSolidColorBrush(desc, &widgets_desc);
-                D2D1_COLOR_F div = (effective_theme_ == ThemeMode::Light)
-                    ? D2D1::ColorF(0.06f, 0.05f, 0.06f, 0.10f)
-                    : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f);
-                render_target_->CreateSolidColorBrush(div, &widgets_div);
-            }
-
-            const auto draw_widgets_card = [&](float top, float bot) {
-                draw_group_card(D2D1::RectF(w.card_left, top, w.card_right, bot));
-            };
-            const auto draw_widgets_title = [&](const wchar_t* label, float top) {
-                render_target_->DrawText(
-                    label, static_cast<UINT32>(wcslen(label)), format_body_bold_,
-                    D2D1::RectF(w.card_left + w.pad, top, w.card_right - w.pad, top + w.title_h),
-                    brush_text_primary_
-                );
-            };
-            const auto draw_widgets_divider = [&](float y) {
-                render_target_->DrawLine(
-                    D2D1::Point2F(w.card_left + w.pad, y),
-                    D2D1::Point2F(w.card_right - w.pad, y),
-                    widgets_div,
-                    1.0f
-                );
-            };
-            // Strict three-column row: [icon box] [title + detail] [toggle]
-            const auto draw_widgets_row = [&](float top, float row_height, float icon_size, float icon_glyph,
-                                              const wchar_t* title, const wchar_t* detail, bool enabled, int symbol,
-                                              bool compact) {
-                const float icon_left = w.card_left + w.pad;
-                const float icon_top = top + (row_height - icon_size) * 0.5f;
-                const float text_left = icon_left + icon_size + w.icon_gap;
-                const float toggle_right = w.card_right - w.toggle_inset_right;
-                const float toggle_left = toggle_right - w.toggle_w;
-                const float toggle_cy = top + row_height * 0.5f;
-                const float text_right = toggle_left - 12.0f;
-
-                // Icon container (32px) with glyph inset (~20px) so it feels light.
-                const D2D1_RECT_F icon_box = D2D1::RectF(icon_left, icon_top, icon_left + icon_size, icon_top + icon_size);
-                const D2D1_ROUNDED_RECT icon_round = D2D1::RoundedRect(icon_box, 8.0f, 8.0f);
-                render_target_->FillRoundedRectangle(icon_round, brush_popup_bg_);
-                render_target_->DrawRoundedRectangle(icon_round, brush_chart_grid_, 1.0f);
-                const float glyph_inset = (icon_size - icon_glyph) * 0.5f;
-                const D2D1_RECT_F glyph_rect = D2D1::RectF(
-                    icon_box.left + glyph_inset, icon_box.top + glyph_inset,
-                    icon_box.right - glyph_inset, icon_box.bottom - glyph_inset
-                );
-                draw_settings_symbol(static_cast<SettingsSymbol>(symbol), glyph_rect, brush_text_primary_);
-
-                // Toggle — fixed right edge, never crowded against the card border.
-                const D2D1_RECT_F track = D2D1::RectF(
-                    toggle_left, toggle_cy - w.toggle_h * 0.5f,
-                    toggle_right, toggle_cy + w.toggle_h * 0.5f
-                );
-                if (enabled) {
-                    render_target_->FillRoundedRectangle(D2D1::RoundedRect(track, 10.0f, 10.0f), brush_accent_dl_);
-                } else {
-                    render_target_->FillRoundedRectangle(D2D1::RoundedRect(track, 10.0f, 10.0f), brush_card_border_);
-                }
-                render_target_->FillEllipse(
-                    D2D1::Ellipse(
-                        D2D1::Point2F(
-                            enabled ? track.right - w.toggle_h * 0.5f : track.left + w.toggle_h * 0.5f,
-                            toggle_cy
-                        ),
-                        w.thumb_r, w.thumb_r
-                    ),
-                    brush_background_
-                );
-
-                // The dense floating-monitor rows use the app's smaller text
-                // formats, while the primary taskbar rows keep a stronger
-                // title. Both retain the same icon/text/control columns.
-                const float title_top = compact ? top + 3.0f : top + 5.0f;
-                const float title_bottom = compact ? top + 20.0f : top + 23.0f;
-                const float detail_top = compact ? top + 20.0f : top + 25.0f;
-                const float detail_bottom = compact ? top + 38.0f : top + 43.0f;
-                render_target_->DrawText(
-                    title, static_cast<UINT32>(wcslen(title)), format_body_bold_,
-                    D2D1::RectF(text_left, title_top, text_right, title_bottom),
-                    brush_text_primary_
-                );
-                if (detail && detail[0]) {
-                    render_target_->DrawText(
-                        detail, static_cast<UINT32>(wcslen(detail)), format_dashboard_note_,
-                        D2D1::RectF(text_left, detail_top, text_right, detail_bottom),
-                        widgets_desc
-                    );
-                }
-            };
-
-            render_target_->PushAxisAlignedClip(
-                D2D1::RectF(widgets_content_left - 2.0f, widgets_view_top, mx + mw - 6.0f, widgets_view_bottom),
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
-            );
-            render_target_->DrawText(
-                L"Widgets", 7, format_dashboard_value_,
-                D2D1::RectF(widgets_content_left, my - settings_widgets_scroll_offset_ + 84.0f,
-                    widgets_content_right, my - settings_widgets_scroll_offset_ + 114.0f),
-                brush_text_primary_
-            );
-            render_target_->DrawText(
-                L"Configure taskbar and floating monitoring surfaces.",
-                static_cast<UINT32>(wcslen(L"Configure taskbar and floating monitoring surfaces.")),
-                format_dashboard_note_,
-                D2D1::RectF(widgets_content_left, my - settings_widgets_scroll_offset_ + 118.0f,
-                    widgets_content_right, my - settings_widgets_scroll_offset_ + 140.0f),
-                brush_text_secondary_
-            );
-
-            // ── Taskbar Widget ────────────────────────────────────────
-            draw_widgets_card(w.tb_top, w.tb_bot);
-            draw_widgets_title(L"Taskbar Widget", w.tb_title);
-            draw_widgets_row(w.tb_r1, w.row_h, w.icon_size, w.icon_glyph,
-                L"Enable taskbar widget", L"Show live monitoring in the taskbar.", draft.widget_enabled, SettingsMonitor, false);
-            draw_widgets_divider(w.tb_d1);
-            draw_widgets_title(L"Taskbar content", w.tb_content_title);
-            const wchar_t* mode_labels[] = { L"Upload & download", L"CPU & memory", L"All four" };
-            const TaskbarWidgetMode modes[] = {
-                TaskbarWidgetMode::Network, TaskbarWidgetMode::System, TaskbarWidgetMode::All
-            };
-            for (int i = 0; i < 3; ++i) {
-                const float top = w.tb_mode_row[i];
-                const auto center = D2D1::Point2F(w.card_left + w.pad + 9.0f, top + w.tb_mode_row_h * 0.5f);
-                const bool selected = draft.widget_mode == modes[i];
-                render_target_->DrawEllipse(D2D1::Ellipse(center, 7.0f, 7.0f),
-                    selected ? brush_accent_dl_ : brush_text_secondary_, 1.5f);
-                if (selected) {
-                    render_target_->FillEllipse(D2D1::Ellipse(center, 3.5f, 3.5f), brush_accent_dl_);
-                }
-                render_target_->DrawText(mode_labels[i], static_cast<UINT32>(wcslen(mode_labels[i])), format_body_,
-                    D2D1::RectF(w.card_left + w.pad + 28.0f, top + 7.0f, w.card_right - w.pad, top + w.tb_mode_row_h),
-                    brush_text_primary_);
-            }
-
-
-            // ── Floating Mini Monitor ─────────────────────────────────
-            draw_widgets_card(w.fl_top, w.fl_bot);
-            draw_widgets_title(L"Floating Mini Monitor", w.fl_title);
-            draw_widgets_row(w.fl_row[0], w.fl_row_h, w.fl_icon_size, w.fl_icon_glyph,
-                L"Enable floating mini monitor", L"Upload and download only.", draft.floating_monitor_enabled, SettingsMonitor, true);
-            draw_widgets_divider(w.fl_div[0]);
-            draw_widgets_row(w.fl_row[1], w.fl_row_h, w.fl_icon_size, w.fl_icon_glyph,
-                L"Always on top", L"Keep monitor above other windows.", draft.floating_monitor_always_on_top, SettingsPin, true);
-            draw_widgets_divider(w.fl_div[1]);
-            draw_widgets_row(w.fl_row[2], w.fl_row_h, w.fl_icon_size, w.fl_icon_glyph,
-                L"Click-through mode", L"Recover using the tray options.", draft.floating_monitor_click_through, SettingsMouse, true);
-            draw_button(D2D1::RectF(w.card_left + w.pad, w.fl_details_top, w.card_right - w.pad, w.fl_details_bot),
-                L"Appearance & position...", true, false);
-
-            render_target_->PopAxisAlignedClip();
-
-            if (settings_widgets_scroll_max_ > 1.0f && widgets_desc && widgets_div) {
-                const float track_left = mx + mw - 10.0f;
-                const float track_right = mx + mw - 7.0f;
-                const float track_top = widgets_view_top + 5.0f;
-                const float track_bottom = widgets_view_bottom - 5.0f;
-                const float track_height = std::max(1.0f, track_bottom - track_top);
-                const float content_height = std::max(
-                    widgets_view_bottom - widgets_view_top,
-                    unscrolled.fl_bot - widgets_view_top
-                );
-                const float thumb_height = std::clamp(
-                    track_height * (widgets_view_bottom - widgets_view_top) / content_height,
-                    28.0f,
-                    track_height
-                );
-                const float thumb_top = track_top +
-                    (track_height - thumb_height) * (settings_widgets_scroll_offset_ / settings_widgets_scroll_max_);
-                render_target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(track_left, track_top, track_right, track_bottom), 2.0f, 2.0f),
-                    widgets_div
-                );
-                render_target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(track_left, thumb_top, track_right, thumb_top + thumb_height), 2.0f, 2.0f),
-                    widgets_desc
-                );
-            }
-
-            if (widgets_desc) widgets_desc->Release();
-            if (widgets_div) widgets_div->Release();
-        } else if (settings_section_ == 2) {
-            const float warnings_content_left = mx + layout.navigation_width + 20.0f;
-            const float warnings_content_right = mx + mw - 18.0f;
-            const float warnings_view_top = my + 148.0f;
-            const float warnings_view_bottom = footer_top - 14.0f;
-            const WarningsSettingsLayout unscrolled = GetMeasuredWarningsLayout(
-                warnings_content_left, warnings_content_right, my
-            );
-            settings_warnings_scroll_max_ = std::max(0.0f, unscrolled.info_bot - warnings_view_bottom);
-            settings_warnings_scroll_offset_ = std::clamp(
-                settings_warnings_scroll_offset_, 0.0f, settings_warnings_scroll_max_
-            );
-            const WarningsSettingsLayout w = GetMeasuredWarningsLayout(
-                warnings_content_left,
-                warnings_content_right,
-                my, settings_warnings_scroll_offset_
-            );
-
-            const auto draw_warning_switch = [&](float center_y, bool enabled) {
-                const D2D1_RECT_F track = D2D1::RectF(
-                    w.toggle_left,
-                    center_y - w.toggle_h * 0.5f,
-                    w.toggle_right,
-                    center_y + w.toggle_h * 0.5f
-                );
-                render_target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(track, w.toggle_h * 0.5f, w.toggle_h * 0.5f),
-                    enabled ? brush_accent_dl_ : brush_card_border_
-                );
-                render_target_->FillEllipse(
-                    D2D1::Ellipse(
-                        D2D1::Point2F(enabled ? track.right - 11.0f : track.left + 11.0f, center_y),
-                        7.0f,
-                        7.0f
-                    ),
-                    brush_background_
-                );
-            };
-            const auto draw_warning_row = [&](int index, SettingsSymbol symbol, const wchar_t* name,
-                                              int value, const wchar_t* unit, bool enabled,
-                                              SettingsNumericField field) {
-                const float top = w.row[index];
-                const D2D1_RECT_F icon_rect = D2D1::RectF(w.card_left + w.pad, top + 4.0f,
-                    w.card_left + w.pad + 24.0f, top + 28.0f);
-                const D2D1_RECT_F input_rect = D2D1::RectF(
-                    w.input_left,
-                    top + 48.0f,
-                    w.input_right,
-                    top + 48.0f + w.control_h
-                );
-                const D2D1_RECT_F unit_rect = D2D1::RectF(
-                    w.unit_left,
-                    input_rect.top,
-                    w.unit_right,
-                    input_rect.bottom
-                );
-                const float text_left = icon_rect.right + 8.0f;
-                render_target_->FillRoundedRectangle(D2D1::RoundedRect(icon_rect, 8.0f, 8.0f), brush_popup_bg_);
-                render_target_->DrawRoundedRectangle(D2D1::RoundedRect(icon_rect, 8.0f, 8.0f), brush_chart_grid_, 1.0f);
-                draw_settings_symbol(symbol, icon_rect, brush_text_primary_);
-                render_target_->DrawText(
-                    name, static_cast<UINT32>(wcslen(name)), format_body_bold_,
-                    D2D1::RectF(text_left, top + 6.0f, w.toggle_left - 8.0f, top + 27.0f), brush_text_primary_
-                );
-                std::wstring rule_note = L"Notify at";
-                if (index >= 2) rule_note += L" \u00B7 " + WatchmanSensors::Format(
-                    dash_snap.temperatures.readings[static_cast<size_t>(index - 2)], GetTickCount64());
-                render_target_->DrawText(
-                    rule_note.c_str(), static_cast<UINT32>(rule_note.size()), format_dashboard_note_,
-                    D2D1::RectF(w.input_left, top + 29.0f, w.card_right - w.pad, top + 45.0f), brush_text_secondary_
-                );
-                draw_value_box(input_rect, std::to_wstring(value), field);
-                render_target_->FillRoundedRectangle(D2D1::RoundedRect(unit_rect, 9.0f, 9.0f), brush_popup_bg_);
-                render_target_->DrawRoundedRectangle(D2D1::RoundedRect(unit_rect, 9.0f, 9.0f), brush_chart_grid_, 1.0f);
-                const auto previous_text_alignment = format_dashboard_note_->GetTextAlignment();
-                const auto previous_paragraph_alignment = format_dashboard_note_->GetParagraphAlignment();
-                format_dashboard_note_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                format_dashboard_note_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                render_target_->DrawText(
-                    unit, static_cast<UINT32>(wcslen(unit)), format_dashboard_note_,
-                    D2D1::RectF(unit_rect.left + 2.0f, unit_rect.top, unit_rect.right - (index == 0 ? 9.0f : 2.0f), unit_rect.bottom),
-                    brush_text_primary_
-                );
-                format_dashboard_note_->SetTextAlignment(previous_text_alignment);
-                format_dashboard_note_->SetParagraphAlignment(previous_paragraph_alignment);
-                if (index == 0) {
-                    DrawVectorIcon(
-                        render_target_, VectorIcon::ChevronDown,
-                        D2D1::RectF(unit_rect.right - 11.0f, unit_rect.top + 10.0f, unit_rect.right - 3.0f, unit_rect.bottom - 9.0f),
-                        brush_text_secondary_, 0.9f
-                    );
-                }
-                draw_warning_switch(top + 16.0f, enabled);
-                if (index + 1 < w.rule_count) {
-                    render_target_->DrawLine(
-                        D2D1::Point2F(w.card_left + w.pad, top + w.row_h - 4.0f),
-                        D2D1::Point2F(w.card_right - w.pad, top + w.row_h - 4.0f),
-                        brush_picker_month_border_,
-                        1.0f
-                    );
-                }
-            };
-
-            render_target_->DrawText(
-                L"Warnings", 8, format_dashboard_value_,
-                D2D1::RectF(w.card_left, w.title_y, w.card_right, w.title_y + 30.0f), brush_text_primary_
-            );
-            render_target_->DrawText(
-                L"Traffic, memory and sensor alerts.", static_cast<UINT32>(wcslen(L"Traffic, memory and sensor alerts.")), format_dashboard_note_,
-                D2D1::RectF(w.card_left, w.subtitle_y, w.card_right, w.subtitle_y + 20.0f), brush_text_secondary_
-            );
-
-            render_target_->PushAxisAlignedClip(
-                D2D1::RectF(warnings_content_left - 4.0f, warnings_view_top, warnings_content_right + 4.0f, warnings_view_bottom),
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
-            );
-            draw_group_card(D2D1::RectF(w.card_left, w.alert_top, w.card_right, w.alert_bot));
-            render_target_->DrawText(
-                L"Windows alerts", static_cast<UINT32>(wcslen(L"Windows alerts")), format_body_bold_,
-                D2D1::RectF(w.card_left + w.pad, w.alert_top + 16.0f, w.toggle_left - 14.0f, w.alert_top + 34.0f), brush_text_primary_
-            );
-            render_target_->DrawText(
-                L"Updates + warnings. Save to apply.",
-                static_cast<UINT32>(wcslen(L"Updates + warnings. Save to apply.")), format_dashboard_note_,
-                D2D1::RectF(w.card_left + w.pad, w.alert_top + 45.0f, w.card_right - w.pad, w.alert_bot - 12.0f), brush_text_secondary_
-            );
-            draw_warning_switch(w.alert_top + 26.0f, draft.alerts_enabled);
-
-            render_target_->DrawText(
-                L"Send a warning when", static_cast<UINT32>(wcslen(L"Send a warning when")), format_body_bold_,
-                D2D1::RectF(w.card_left + w.pad, w.section_label, w.card_right - w.pad, w.section_label + 18.0f), brush_text_primary_
-            );
-            draw_group_card(D2D1::RectF(w.card_left, w.threshold_top, w.card_right, w.threshold_bot));
-            draw_warning_row(0, SettingsTraffic, L"Today's traffic", draft.traffic_warning_threshold,
-                draft.traffic_warning_gigabytes ? L"GiB" : L"MiB", draft.traffic_warning_enabled, SettingsNumericField::TrafficWarning);
-            draw_warning_row(1, SettingsChip, L"Memory usage", draft.memory_warning_threshold, L"%",
-                draft.memory_warning_enabled, SettingsNumericField::MemoryWarning);
-            draw_warning_row(2, SettingsChip, L"CPU temperature", draft.cpu_temp_warning_threshold, L"\u00B0C",
-                draft.cpu_temp_warning_enabled, SettingsNumericField::CpuTemperatureWarning);
-            draw_warning_row(3, SettingsChip, L"GPU temperature", draft.gpu_temp_warning_threshold, L"\u00B0C",
-                draft.gpu_temp_warning_enabled, SettingsNumericField::GpuTemperatureWarning);
-            draw_warning_row(4, SettingsChip, L"Disk temperature", draft.disk_temp_warning_threshold, L"\u00B0C",
-                draft.disk_temp_warning_enabled, SettingsNumericField::DiskTemperatureWarning);
-            draw_warning_row(5, SettingsChip, L"Mainboard temp.", draft.mainboard_temp_warning_threshold, L"\u00B0C",
-                draft.mainboard_temp_warning_enabled, SettingsNumericField::MainboardTemperatureWarning);
-
-            draw_group_card(D2D1::RectF(w.card_left, w.sensors_top, w.card_right, w.sensors_bot));
-            render_target_->DrawText(L"Sensor setup", 12, format_body_bold_,
-                D2D1::RectF(w.card_left + w.pad, w.sensors_top + 14.0f, w.card_right - w.pad, w.sensors_top + 36.0f), brush_text_primary_);
-            if (settings_sensor_setup_text_.layout) render_target_->DrawTextLayout(
-                D2D1::Point2F(w.card_left + w.pad, w.sensors_text_top), settings_sensor_setup_text_.layout.Get(),
-                brush_text_secondary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-
-            draw_group_card(D2D1::RectF(w.card_left, w.info_top, w.card_right, w.info_bot));
-            if (settings_warning_details_text_.layout) render_target_->DrawTextLayout(
-                D2D1::Point2F(w.card_left + w.pad, w.info_text_top), settings_warning_details_text_.layout.Get(),
-                brush_text_secondary_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            render_target_->PopAxisAlignedClip();
-
-            if (settings_warnings_scroll_max_ > 1.0f) {
-                const float track_left = mx + mw - 10.0f;
-                const float track_right = mx + mw - 7.0f;
-                const float track_top = warnings_view_top + 5.0f;
-                const float track_bottom = warnings_view_bottom - 5.0f;
-                const float track_height = std::max(1.0f, track_bottom - track_top);
-                const float content_height = std::max(
-                    warnings_view_bottom - warnings_view_top,
-                    unscrolled.info_bot - warnings_view_top
-                );
-                const float thumb_height = std::clamp(
-                    track_height * (warnings_view_bottom - warnings_view_top) / content_height,
-                    28.0f,
-                    track_height
-                );
-                const float thumb_top = track_top +
-                    (track_height - thumb_height) * (settings_warnings_scroll_offset_ / settings_warnings_scroll_max_);
-                render_target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(track_left, track_top, track_right, track_bottom), 2.0f, 2.0f),
-                    brush_chart_grid_
-                );
-                render_target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(track_left, thumb_top, track_right, thumb_top + thumb_height), 2.0f, 2.0f),
-                    brush_text_secondary_
-                );
-            }
-        } else if (settings_section_ == 3) {
-            const float left = mx + layout.navigation_width + 20.0f;
-            const float right = mx + mw - 18.0f;
-            const auto page = GetFloatingMonitorSettingsLayout(
-                left, right, my, mh, settings_appearance_scroll_offset_
-            );
-            settings_appearance_scroll_offset_ = page.scroll_offset;
-            settings_appearance_scroll_max_ = page.scroll_max;
-            const auto defaults = GetFloatingMonitorDefaultColors();
-
-            draw_page_title(L"Floating Monitor", L"Drag to move. Lock to keep it in place.");
-            render_target_->PushAxisAlignedClip(
-                D2D1::RectF(left - 2.0f, page.view_top, right + 2.0f, page.view_bottom),
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
-            );
-            const auto draw_monitor_card = [&](const D2D1_RECT_F& rect, const wchar_t* title) {
-                draw_group_card(rect);
-                render_target_->DrawText(title, static_cast<UINT32>(wcslen(title)), format_body_bold_,
-                    D2D1::RectF(rect.left + 18.0f, rect.top + 14.0f, rect.right - 18.0f, rect.top + 34.0f), brush_text_primary_);
-            };
-            draw_monitor_card(page.controls_card, L"Position & transparency");
-            const auto draw_monitor_toggle = [&](const D2D1_RECT_F& row, const wchar_t* title, const wchar_t* detail, bool enabled) {
-                const D2D1_RECT_F track = D2D1::RectF(row.right - 40.0f, row.top + 12.0f, row.right, row.top + 34.0f);
-                render_target_->FillRoundedRectangle(D2D1::RoundedRect(track, 11.0f, 11.0f), enabled ? brush_accent_dl_ : brush_card_border_);
-                render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(enabled ? track.right - 11.0f : track.left + 11.0f, row.top + 23.0f), 7.0f, 7.0f), brush_background_);
-                render_target_->DrawText(title, static_cast<UINT32>(wcslen(title)), format_body_,
-                    D2D1::RectF(row.left, row.top + 4.0f, track.left - 10.0f, row.top + 24.0f), brush_text_primary_);
-                render_target_->DrawText(detail, static_cast<UINT32>(wcslen(detail)), format_dashboard_note_,
-                    D2D1::RectF(row.left, row.top + 26.0f, track.left - 10.0f, row.bottom - 4.0f), brush_text_secondary_);
-            };
-            draw_monitor_card(page.readings_card, L"Readings");
-            draw_monitor_toggle(page.cpu_row, L"CPU usage", L"Show live CPU percentage.", draft.floating_monitor_show_cpu);
-            draw_monitor_toggle(page.memory_row, L"Memory usage", L"Show live memory percentage.", draft.floating_monitor_show_memory);
-            draw_monitor_toggle(page.lock_row, L"Lock position", L"Drag when unlocked.", draft.floating_monitor_lock_position);
-            draw_monitor_toggle(page.transparent_row, L"Transparent", L"Text stays solid.", draft.floating_monitor_transparent_background);
-            render_target_->DrawText(L"Panel", 5, format_body_,
-                D2D1::RectF(page.lock_row.left, page.opacity_minus.top + 7.0f, page.opacity_minus.left - 10.0f, page.opacity_minus.bottom), brush_text_primary_);
-            draw_button(page.opacity_minus, L"\u2212", draft.floating_monitor_opacity > FloatingMonitorLayout::minimum_opacity, false);
-            const std::wstring opacity_text = std::to_wstring(draft.floating_monitor_opacity) + L"%";
-            draw_button(page.opacity_value, opacity_text.c_str(), true, false);
-            draw_button(page.opacity_plus, L"+", draft.floating_monitor_opacity < FloatingMonitorLayout::maximum_opacity, false);
-            draw_button(page.reset_position, L"Reset position", true, false);
-
-            draw_monitor_card(page.colors_card, L"Colors");
-            const wchar_t* labels[] = { L"Values", L"Upload", L"Download", L"CPU", L"Memory" };
-            const COLORREF colors[] = {
-                draft.floating_monitor_text_color, draft.floating_monitor_upload_color,
-                draft.floating_monitor_download_color, draft.floating_monitor_cpu_color,
-                draft.floating_monitor_memory_color
-            };
-            for (size_t index = 0; index < page.color_count; ++index) {
-                const auto& row = page.color_rows[index];
-                const auto& swatch = page.color_controls[index];
-                const COLORREF value = colors[index] == CLR_INVALID ? defaults[index] : colors[index];
-                render_target_->DrawText(labels[index], static_cast<UINT32>(wcslen(labels[index])), format_body_,
-                    D2D1::RectF(row.left, row.top + 5.0f, swatch.left - 12.0f, row.top + 25.0f), brush_text_primary_);
-                std::wstring detail = L"Default: white";
-                if (colors[index] != CLR_INVALID) {
-                    wchar_t hex[8]{};
-                    swprintf_s(hex, L"#%02X%02X%02X", GetRValue(value), GetGValue(value), GetBValue(value));
-                    detail = hex;
-                }
-                render_target_->DrawText(detail.c_str(), static_cast<UINT32>(detail.size()), format_dashboard_note_,
-                    D2D1::RectF(row.left, row.top + 27.0f, swatch.left - 12.0f, row.bottom - 5.0f), brush_text_secondary_);
-                ID2D1SolidColorBrush* color_brush = nullptr;
-                if (SUCCEEDED(render_target_->CreateSolidColorBrush(
-                        D2D1::ColorF(GetRValue(value) / 255.0f, GetGValue(value) / 255.0f, GetBValue(value) / 255.0f),
-                        &color_brush))) {
-                    render_target_->FillRoundedRectangle(D2D1::RoundedRect(swatch, 8.0f, 8.0f), color_brush);
-                    color_brush->Release();
-                }
-                const bool hovered = mouse_y_ >= page.view_top && mouse_y_ <= page.view_bottom &&
-                    IsPointInside(swatch, mouse_x_, mouse_y_);
-                render_target_->DrawRoundedRectangle(D2D1::RoundedRect(swatch, 8.0f, 8.0f),
-                    hovered ? brush_text_primary_ : brush_chart_grid_, hovered ? 1.5f : 1.0f);
-                if (index + 1 < page.color_count) {
-                    render_target_->DrawLine(D2D1::Point2F(row.left, row.bottom), D2D1::Point2F(row.right, row.bottom),
-                        brush_picker_month_border_, 0.75f);
-                }
-            }
-
-            draw_monitor_card(page.font_card, L"Text style");
-            constexpr wchar_t font_description[] = L"Segoe UI \u00b7 Light by default";
-            render_target_->DrawText(font_description, static_cast<UINT32>(wcslen(font_description)),
-                format_dashboard_note_, page.font_description, brush_text_secondary_);
-            render_target_->DrawText(L"Weight", 6, format_body_, page.weight_label, brush_text_primary_);
-            for (size_t index = 0; index < page.weight_controls.size(); ++index) {
-                const auto weight = FloatingMonitorText::weights[index];
-                draw_button(page.weight_controls[index], FloatingMonitorText::Label(weight), true,
-                    draft.floating_monitor_text_weight == weight);
-            }
-            render_target_->DrawText(L"Size", 4, format_body_,
-                D2D1::RectF(page.font_description.left, page.font_minus.top + 8.0f,
-                    page.font_minus.left - 8.0f, page.font_minus.bottom), brush_text_primary_);
-            draw_button(page.font_minus, L"\u2212", draft.floating_monitor_font_size > FloatingMonitorLayout::minimum_font_size, false);
-            const std::wstring font_size_text = std::to_wstring(draft.floating_monitor_font_size) + L" px";
-            draw_button(page.font_value, font_size_text.c_str(), true, false);
-            draw_button(page.font_plus, L"+", draft.floating_monitor_font_size < FloatingMonitorLayout::maximum_font_size, false);
-            if (page.preview.bottom >= page.view_top && page.preview.top <= page.view_bottom) {
-                ID2D1SolidColorBrush* preview_brush = nullptr;
-                if (SUCCEEDED(render_target_->CreateSolidColorBrush(
-                        D2D1::ColorF(FloatingMonitorLayout::panel_background_color), &preview_brush))) {
-                    render_target_->FillRoundedRectangle(D2D1::RoundedRect(page.preview, 8.0f, 8.0f), preview_brush);
-                    std::wstring sample = L"UP   1.2 MB/s   DN   8.6 MB/s";
-                    if (draft.floating_monitor_show_cpu || draft.floating_monitor_show_memory) sample += L"\n";
-                    if (draft.floating_monitor_show_cpu) sample += L"CPU   24%";
-                    if (draft.floating_monitor_show_cpu && draft.floating_monitor_show_memory) sample += L"   ";
-                    if (draft.floating_monitor_show_memory) sample += L"MEM   58%";
-                    Microsoft::WRL::ComPtr<IDWriteTextLayout> preview_text;
-                    if (SUCCEEDED(dwrite_factory_->CreateTextLayout(sample.c_str(), static_cast<UINT32>(sample.size()), format_floating_preview_,
-                            page.preview.right - page.preview.left - 24.0f, page.preview.bottom - page.preview.top - 16.0f,
-                            preview_text.GetAddressOf()))) {
-                        const DWRITE_TEXT_RANGE all{0, static_cast<UINT32>(sample.size())};
-                        preview_text->SetFontSize(static_cast<float>(draft.floating_monitor_font_size), all);
-                        preview_text->SetFontWeight(
-                            static_cast<DWRITE_FONT_WEIGHT>(FloatingMonitorText::Value(draft.floating_monitor_text_weight)), all);
-                        preview_text->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                        preview_text->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        const auto color = [](COLORREF value) {
-                            return D2D1::ColorF(GetRValue(value) / 255.0f, GetGValue(value) / 255.0f, GetBValue(value) / 255.0f);
-                        };
-                        preview_brush->SetColor(color(colors[0] == CLR_INVALID ? defaults[0] : colors[0]));
-                        const wchar_t* tokens[] = {L"UP", L"DN", L"CPU", L"MEM"};
-                        for (size_t index = 0; index < std::size(tokens); ++index) {
-                            const size_t start = sample.find(tokens[index]);
-                            if (start == std::wstring::npos) continue;
-                            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> label_ink;
-                            if (SUCCEEDED(render_target_->CreateSolidColorBrush(
-                                    color(colors[index + 1] == CLR_INVALID ? defaults[index + 1] : colors[index + 1]),
-                                    label_ink.GetAddressOf()))) {
-                                preview_text->SetDrawingEffect(label_ink.Get(),
-                                    DWRITE_TEXT_RANGE{static_cast<UINT32>(start), static_cast<UINT32>(wcslen(tokens[index]))});
-                            }
-                        }
-                        render_target_->DrawTextLayout(D2D1::Point2F(page.preview.left + 12.0f, page.preview.top + 8.0f),
-                            preview_text.Get(), preview_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                    }
-                    preview_brush->Release();
-                }
-                render_target_->DrawRoundedRectangle(D2D1::RoundedRect(page.preview, 8.0f, 8.0f), brush_card_border_, 1.0f);
-            }
-            constexpr wchar_t preview_caption[] = L"No outline. Save Changes to apply.";
-            render_target_->DrawText(preview_caption, static_cast<UINT32>(wcslen(preview_caption)), format_dashboard_note_,
-                page.preview_caption, brush_text_secondary_);
-            render_target_->PopAxisAlignedClip();
-
-            if (page.scroll_max > 1.0f) {
-                const float track_left = mx + mw - 10.0f;
-                const float track_right = mx + mw - 7.0f;
-                const float track_top = page.view_top + 5.0f;
-                const float track_bottom = page.view_bottom - 5.0f;
-                const float track_height = std::max(1.0f, track_bottom - track_top);
-                const float viewport_height = page.view_bottom - page.view_top;
-                const float thumb_height = std::clamp(track_height * viewport_height / (viewport_height + page.scroll_max), 28.0f, track_height);
-                const float thumb_top = track_top + (track_height - thumb_height) * (page.scroll_offset / page.scroll_max);
-                render_target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track_left, track_top, track_right, track_bottom), 2.0f, 2.0f), brush_chart_grid_);
-                render_target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track_left, thumb_top, track_right, thumb_top + thumb_height), 2.0f, 2.0f), brush_text_secondary_);
+            numeric(RectF(w.input_left, input, w.input_right, input + w.control_h), std::to_wstring(rule.threshold), rule.field);
+            const Rect unit = RectF(w.unit_left, input, w.unit_right, input + w.control_h);
+            if (i == 0) ui.Button(unit, d.traffic_warning_gigabytes ? L"GiB" : L"MiB");
+            else ui.Text(unit, i == 1 ? L"%" : L"\u00B0C", ui.choice, ui.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            ui.Switch(w.toggle_right, y + w.switch_offset + 11, rule.enabled);
+            const bool help_follows = i == WarningsSettingsText::cpu_rule && w.cpu_help_bottom > w.cpu_help_top;
+            if (i < w.rule_count - 1 && !help_follows) {
+                ui.Divider(RectF(left + w.pad, y, right - w.pad, y + w.row_h));
             }
         }
+        if (w.cpu_help_bottom > w.cpu_help_top && settings_cpu_help_text_.layout) {
+            const auto panel = RectF(left + w.pad, w.cpu_help_top, right - w.pad, w.cpu_help_bottom);
+            ui.Fill(panel, ui.field, 8);
+            ui.Stroke(panel, ui.line, 8);
+            ui.Text(Row(panel, 7, 20, 12), WarningsSettingsText::cpu_help_title, ui.note_format, ui.ink);
+            render_target_->DrawTextLayout(Point2F(panel.left + 12, panel.top + 27),
+                settings_cpu_help_text_.layout.Get(), ui.Color(ui.muted));
+        }
+        ui.Card(RectF(left, w.sensors_top, right, w.sensors_bot), L"Temperature sensors");
+        ui.Card(RectF(left, w.info_top, right, w.info_bot));
+        if (settings_sensor_setup_text_.layout) render_target_->DrawTextLayout(
+            Point2F(left + w.pad, w.sensors_text_top), settings_sensor_setup_text_.layout.Get(), ui.Color(ui.muted));
+        if (settings_warning_details_text_.layout) render_target_->DrawTextLayout(
+            Point2F(left + w.pad, w.info_text_top), settings_warning_details_text_.layout.Get(), ui.Color(ui.muted));
+    } else if (settings_section_ == taskbar) {
+        const auto page = GetTaskbar(m, settings_scroll_offset_);
+        set_scroll(page.scroll_max);
+        ui.Card(page.display);
+        ui.Toggle(page.enabled, L"Show taskbar widget", d.widget_enabled);
+        ui.Divider(page.enabled);
+        ui.Text(Row(page.display, 60, 28), L"Readings", ui.bold, ui.ink);
+        const wchar_t* modes[] = {narrow ? L"Network" : L"Network speeds", narrow ? L"System" : L"CPU & memory", L"Both"};
+        for (int i = 0; i < 3; ++i) ui.Button(Option(page.mode, i, 3), modes[i], d.widget_mode == settings_modes[i]);
+        ui.Text(Row(page.display, 132, 28), L"Font", ui.bold, ui.ink);
+        const auto font = d.taskbar_appearance.font;
+        const bool light_font = font == TaskbarAppearance::Font::Bahnschrift;
+        ui.Button(Option(page.font, 0, 2), L"JetBrains Mono", !light_font);
+        ui.Button(Option(page.font, 1, 2), right - left < 274 ? L"Bahnschrift" : L"Bahnschrift Light", light_font);
 
-        render_target_->DrawLine(D2D1::Point2F(mx + layout.navigation_width + 0.5f, footer_top - 10.0f),
-            D2D1::Point2F(mx + mw - 18.0f, footer_top - 10.0f), brush_chart_grid_, 0.5f);
-        // Footer buttons — equal height, roomier gap, shared baseline
-        const float btn_h = 34.0f;
-        const float btn_y = footer_top + 10.0f;
-        const bool compact_footer = content_width < 320.0f;
-        const float btn_gap = compact_footer ? 8.0f : 12.0f;
-        const float rec_w = compact_footer ? 94.0f : 118.0f;
-        const float undo_w = compact_footer ? 60.0f : 72.0f;
-        const float save_w = content_right - (content_left + rec_w + btn_gap + undo_w + btn_gap);
-        const D2D1_RECT_F recommended_rect = D2D1::RectF(content_left, btn_y, content_left + rec_w, btn_y + btn_h);
-        const D2D1_RECT_F undo_rect = D2D1::RectF(content_left + rec_w + btn_gap, btn_y, content_left + rec_w + btn_gap + undo_w, btn_y + btn_h);
-        const D2D1_RECT_F save_rect = D2D1::RectF(content_right - save_w, btn_y, content_right, btn_y + btn_h);
-        // Draw Recommended button with gear icon
-        {
-            const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(recommended_rect, 8.0f, 8.0f);
-            render_target_->FillRoundedRectangle(rr, brush_popup_bg_);
-            render_target_->DrawRoundedRectangle(rr, brush_chart_grid_, 1.0f);
-            // Small gear icon
-            const D2D1_RECT_F gear_icon = D2D1::RectF(recommended_rect.left + 10.0f, recommended_rect.top + 8.0f, recommended_rect.left + 24.0f, recommended_rect.bottom - 8.0f);
-            draw_settings_symbol(SettingsGear, gear_icon, brush_text_primary_);
-            const wchar_t* defaults_label = settings_section_ == 3 ? L"Defaults" : (compact_footer ? L"Reset" : L"Recommended");
-            render_target_->DrawText(defaults_label, static_cast<UINT32>(wcslen(defaults_label)), format_limit_button_,
-                D2D1::RectF(recommended_rect.left + 22.0f, recommended_rect.top, recommended_rect.right, recommended_rect.bottom), brush_text_primary_);
+        const bool light_bar = settings_light_taskbar_;
+        SettingsPainter::Palette stored{};
+        std::copy(d.taskbar_appearance.colors.begin(), d.taskbar_appearance.colors.end(), stored.begin());
+        const unsigned preview_bg = light_bar ? 0xF0F2F6 : 0x1C2029;
+        const auto colors = ui.Colors(page.colors, stored, GetTaskbarDefaultColors(light_bar), preview_bg);
+        const auto size = TaskbarWidgetLayout::PreferredSize(d.widget_mode, false, 36, 96, font);
+        const auto layout = TaskbarWidgetLayout::Get(size.width, size.height, d.widget_mode, false, 96, 0, font);
+        ui.Fill(page.preview, D2D1::ColorF(preview_bg));
+        ui.Stroke(page.preview, ui.line);
+        const float x = std::floor((page.preview.left + page.preview.right - size.width) / 2);
+        const float y = page.preview.top + 19;
+        auto* preview_font = SettingsPreviewFont(false);
+        const auto sample = [&](const wchar_t* value, TaskbarWidgetLayout::Rect r, int index) {
+            ui.Text(RectF(x + r.left, y + r.top, x + r.right, y + r.bottom), value,
+                preview_font, D2D1::ColorF(ui.RGBColor(colors[index])));
+        };
+        if (layout.show_network) {
+            auto up = layout.upload_value, down = layout.download_value;
+            up.right = layout.upload_unit.right;
+            down.right = layout.download_unit.right;
+            sample(L"\u2191", layout.upload_arrow, 1);
+            sample(L"\u2193", layout.download_arrow, 2);
+            sample(d.use_bits_per_second ? L"1.2 Mbps" : L"1.2 MB/s", up, 0);
+            sample(d.use_bits_per_second ? L"8.6 Mbps" : L"8.6 MB/s", down, 0);
         }
-        // Draw Undo button with undo arrow icon
-        {
-            const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(undo_rect, 8.0f, 8.0f);
-            render_target_->FillRoundedRectangle(rr, brush_popup_bg_);
-            render_target_->DrawRoundedRectangle(rr, brush_chart_grid_, 1.0f);
-            DrawVectorIcon(
-                render_target_,
-                VectorIcon::Undo,
-                D2D1::RectF(undo_rect.left + 8.0f, undo_rect.top + 7.0f, undo_rect.left + 24.0f, undo_rect.bottom - 7.0f),
-                preferences_dirty_ ? brush_text_primary_ : brush_text_secondary_,
-                1.15f
-            );
-            render_target_->DrawText(L"Undo", 4, format_limit_button_,
-                D2D1::RectF(undo_rect.left + 20.0f, undo_rect.top, undo_rect.right, undo_rect.bottom),
-                preferences_dirty_ ? brush_text_primary_ : brush_text_secondary_);
+        if (layout.show_system) {
+            sample(L"CPU", layout.cpu_label, 3);
+            sample(L"24%", layout.cpu_value, 3);
+            sample(L"MEM", layout.memory_label, 4);
+            sample(L"58%", layout.memory_value, 4);
         }
-        // Draw Save Changes button (always primary/filled style)
-        {
-            const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(save_rect, 8.0f, 8.0f);
-            render_target_->FillRoundedRectangle(rr, brush_text_primary_);
-            DrawVectorIcon(
-                render_target_,
-                VectorIcon::Save,
-                D2D1::RectF(save_rect.left + 10.0f, save_rect.top + 7.0f, save_rect.left + 26.0f, save_rect.bottom - 7.0f),
-                brush_active_text_,
-                1.15f
-            );
-            const wchar_t* save_label = compact_footer ? L"Save" : L"Save Changes";
-            render_target_->DrawText(save_label, static_cast<UINT32>(wcslen(save_label)), format_limit_button_,
-                D2D1::RectF(save_rect.left + 24.0f, save_rect.top, save_rect.right, save_rect.bottom),
-                brush_active_text_);
+    } else {
+        const auto p = GetFloatingMonitorSettingsLayout(left, right, my, m.height, settings_scroll_offset_);
+        set_scroll(p.scroll_max);
+        ui.Card(p.readings_card);
+        ui.Toggle(p.enabled_row, L"Show floating widget", d.floating_monitor_enabled);
+        ui.Divider(p.enabled_row);
+        ui.Toggle(p.cpu_row, L"Show CPU usage", d.floating_monitor_show_cpu);
+        ui.Divider(p.cpu_row);
+        ui.Toggle(p.memory_row, L"Show memory usage", d.floating_monitor_show_memory);
+        ui.Card(p.font_card, L"Text style");
+        ui.Text(p.font_description, L"Segoe UI for the floating widget", ui.choice, ui.muted);
+        ui.Text(p.weight_label, L"Weight", ui.body, ui.ink);
+        for (size_t i = 0; i < p.weight_controls.size(); ++i) {
+            const auto weight = FloatingMonitorText::weights[i];
+            ui.Button(p.weight_controls[i], FloatingMonitorText::Label(weight), weight == d.floating_monitor_text_weight);
         }
+        const auto stepper = [&](Rect minus, Rect value, Rect plus, const wchar_t* name,
+                                 int current, const wchar_t* unit, int low, int high) {
+            ui.Text(RectF(p.font_description.left, minus.top, minus.left - 5, minus.bottom), name, ui.body, ui.ink);
+            ui.Button(minus, L"\u2212", false, current > low);
+            ui.Text(value, std::to_wstring(current) + unit, ui.bold, ui.ink, DWRITE_TEXT_ALIGNMENT_CENTER);
+            ui.Button(plus, L"+", false, current < high);
+        };
+        const int size = d.floating_monitor_font_size;
+        stepper(p.font_minus, p.font_value, p.font_plus, narrow ? L"Size" : L"Text size", size, L" px",
+            FloatingMonitorLayout::minimum_font_size, FloatingMonitorLayout::maximum_font_size);
+        SettingsPainter::Palette stored{};
+        const auto values = d.FloatingColors();
+        for (size_t i = 0; i < values.size(); ++i) stored[i] = *values[i];
+        // Match the black panel composited over the blue-gray preview desktop.
+        const int visible = d.floating_monitor_transparent_background ? 100 : 100 - d.floating_monitor_opacity;
+        const unsigned preview_bg = ui.RGBColor(RGB(69 * visible / 100, 90 * visible / 100, 121 * visible / 100));
+        const auto colors = ui.Colors(p.colors_card, stored, GetFloatingMonitorDefaultColors(), preview_bg);
+        if (p.preview.bottom >= m.Top() && p.preview.top < m.Bottom()) {
+            const int w = FloatingMonitorLayout::Width(size);
+            const int h = FloatingMonitorLayout::Height(size, d.floating_monitor_show_cpu, d.floating_monitor_show_memory);
+            const auto f = FloatingMonitorLayout::Get(w, h, size, d.floating_monitor_show_cpu, d.floating_monitor_show_memory);
+            const float x = std::floor((p.preview.left + p.preview.right - w) / 2);
+            const float y = std::floor((p.preview.top + p.preview.bottom - h) / 2);
+            ui.Fill(p.preview, D2D1::ColorF(0x455A79));
+            if (!d.floating_monitor_transparent_background) {
+                pen->SetColor(D2D1::ColorF(FloatingMonitorLayout::panel_background_color, d.floating_monitor_opacity / 100.f));
+                render_target_->FillRoundedRectangle(D2D1::RoundedRect(RectF(x, y, x + w, y + h), 6, 6), pen.Get());
+            }
+            auto* preview_font = SettingsPreviewFont(true);
+            const auto sample = [&](const wchar_t* value, FloatingMonitorLayout::Rect r, int index) {
+                ui.Text(RectF(x + r.left, y + r.top, x + r.right, y + r.bottom), value,
+                    preview_font, D2D1::ColorF(ui.RGBColor(colors[index])));
+            };
+            sample(L"UP", f.upload_label, 1);
+            sample(L"DN", f.download_label, 2);
+            sample(d.use_bits_per_second ? L"1.2 Mbps" : L"1.2 MB/s", f.upload_value, 0);
+            sample(d.use_bits_per_second ? L"8.6 Mbps" : L"8.6 MB/s", f.download_value, 0);
+            sample(L"CPU", f.cpu_label, 3);
+            sample(L"24%", f.cpu_value, 0);
+            sample(L"MEM", f.memory_label, 4);
+            sample(L"58%", f.memory_value, 0);
+        }
+        ui.Text(p.preview_caption, L"Preview with sample readings", ui.note_format, ui.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        ui.Card(p.controls_card, L"Window behavior");
+        ui.Toggle(p.topmost_row, L"Always on top", d.floating_monitor_always_on_top);
+        ui.Divider(p.topmost_row);
+        ui.Toggle(p.click_through_row, L"Click through", d.floating_monitor_click_through, L"Send clicks to the app behind");
+        ui.Divider(p.click_through_row);
+        ui.Toggle(p.lock_row, L"Lock position", d.floating_monitor_lock_position);
+        ui.Divider(p.lock_row);
+        ui.Toggle(p.transparent_row, L"Transparent background", d.floating_monitor_transparent_background);
+        ui.Divider(p.transparent_row);
+        if (d.floating_monitor_transparent_background) {
+            ui.Text(RectF(p.display.left, p.opacity_minus.top, p.display.right, p.opacity_plus.bottom),
+                L"Turn off transparency to adjust opacity.", ui.note_format, ui.muted);
+        } else {
+            stepper(p.opacity_minus, p.opacity_value, p.opacity_plus, narrow ? L"Opacity" : L"Background opacity",
+                d.floating_monitor_opacity, L"%", FloatingMonitorLayout::minimum_opacity, FloatingMonitorLayout::maximum_opacity);
+        }
+        ui.Text(RectF(p.display.left, p.display.top - 29, p.display.right, p.display.top - 3), L"Display", ui.body, ui.ink);
+        const auto& device = d.floating_monitor_display_device;
+        ui.Picker(p.display, device.empty() ? L"Primary display" :
+            (device.find(L"\\\\.\\DISPLAY") == 0 ? L"Display " + device.substr(11) : device));
+        ui.Button(p.reset_position, floating_monitor_reset_position_requested_ ? L"Cancel position reset" : L"Reset position on save",
+            floating_monitor_reset_position_requested_);
+    }
+    ui.mouse_y = mouse_client_y_;
+    render_target_->SetTransform(D2D1::Matrix3x2F::Identity());
+    render_target_->PopAxisAlignedClip();
+    if (settings_scroll_max_ > 0) {
+        const Rect thumb = ScrollThumb(m, settings_scroll_offset_, settings_scroll_max_);
+        ui.Fill(thumb, ui.Hot(thumb) || settings_scroll_grab_ >= 0 ? ui.accent : ui.inactive, 2.5f);
+    }
+
+    const bool failed = settings_save_status_ == SettingsSaveStatus::Failed;
+    const bool pending = preferences_dirty_ || settings_numeric_field_ != SettingsNumericField::None;
+#ifdef WATCHMAN_LICENSE_PREVIEW
+    if (settings_section_ == license && !pending && !failed) {
+        const auto demo = WatchmanLicense::ScenarioButton(m);
+        ui.Text(RectF(mx+18,demo.top,demo.left-5,demo.bottom),
+            license_.storage_error ? L"Demo unavailable after restart" : L"Dhoni Labs   /   License preview",
+            ui.choice,license_.storage_error ? WatchmanLicense::Ink(WatchmanLicense::Tone::Red,dark) : ui.muted);
+        ui.Button(demo,license_.page==WatchmanLicense::Page::Scenarios ? L"Back to license" : L"Demo options",
+            license_focus_ == static_cast<int>(license_.Content().actions.size()));
         return;
     }
-
-    if (settings_section_ == 0) {
-        draw_page_title(L"GENERAL", L"Startup, appearance, and shared monitoring settings.");
-        draw_toggle(my + 145.0f, L"Launch on Windows startup", L"Open Watchman after you sign in.", autostart_enabled_);
-
-        draw_section_label(L"APPEARANCE", my + 212.0f);
-        const wchar_t* theme_labels[] = { L"Dark", L"Light", L"Auto" };
-        const float theme_top = my + 240.0f;
-        const float option_width = content_width / UIStyle::theme_count;
-        for (int i = 0; i < UIStyle::theme_count; ++i) {
-            const float option_x = content_left + option_width * static_cast<float>(i);
-            const bool selected = static_cast<int>(current_theme_) == i;
-            const D2D1_POINT_2F center = D2D1::Point2F(option_x + 8.0f, theme_top + 14.0f);
-            render_target_->DrawEllipse(D2D1::Ellipse(center, 7.0f, 7.0f), brush_text_secondary_, 1.25f);
-            if (selected) {
-                render_target_->FillEllipse(D2D1::Ellipse(center, 3.5f, 3.5f), brush_accent_dl_);
-            }
-            render_target_->DrawText(
-                theme_labels[i], static_cast<UINT32>(wcslen(theme_labels[i])), format_status_,
-                D2D1::RectF(option_x + 20.0f, theme_top, option_x + option_width - 2.0f, theme_top + 28.0f), brush_text_primary_
-            );
-        }
-
-        draw_section_label(L"MONITORING ADAPTER", my + 292.0f);
-        draw_adapter_row(my + 319.0f);
-        render_target_->DrawText(
-            L"This source is used across the dashboard and taskbar widget.",
-            static_cast<UINT32>(wcslen(L"This source is used across the dashboard and taskbar widget.")),
-            format_status_,
-            D2D1::RectF(content_left, my + 363.0f, content_right, my + 400.0f), brush_text_secondary_
-        );
-    } else if (settings_section_ == 1) {
-        draw_page_title(L"TASKBAR WIDGET", L"Control the lightweight taskbar monitor.");
-        draw_toggle(my + 145.0f, L"Show taskbar speed widget", L"Keep upload and download visible in the taskbar.", widget_enabled_);
-        draw_toggle(my + 201.0f, L"Upload & download", L"Show network speeds only.", widget_mode_ == TaskbarWidgetMode::Network);
-        draw_toggle(my + 257.0f, L"CPU & memory", L"Show system usage only.", widget_mode_ == TaskbarWidgetMode::System);
-        draw_toggle(my + 313.0f, L"All four", L"Show network speeds and system usage.", widget_mode_ == TaskbarWidgetMode::All);
-
-        draw_section_label(L"MONITORING ADAPTER", my + 388.0f);
-        draw_adapter_row(my + 415.0f);
-        render_target_->DrawText(
-            L"Choose Auto to follow the Windows default connection.",
-            static_cast<UINT32>(wcslen(L"Choose Auto to follow the Windows default connection.")),
-            format_status_,
-            D2D1::RectF(content_left, my + 459.0f, content_right, my + 495.0f), brush_text_secondary_
-        );
-    } else {
-        draw_page_title(L"USAGE WARNINGS", L"Manage the alerts Watchman can show.");
-        draw_toggle(my + 145.0f, L"Enable Watchman alerts", L"Allow network-health notifications.", alerts_enabled_);
-
-        const D2D1_RECT_F future = D2D1::RectF(content_left, my + 215.0f, content_right, my + 312.0f);
-        const D2D1_ROUNDED_RECT future_round = D2D1::RoundedRect(future, 10.0f, 10.0f);
-        render_target_->FillRoundedRectangle(future_round, brush_card_bg_);
-        render_target_->DrawRoundedRectangle(future_round, brush_card_border_, 1.0f);
-        render_target_->DrawText(
-            L"DATA-LIMIT ALERTS", static_cast<UINT32>(wcslen(L"DATA-LIMIT ALERTS")), format_dashboard_label_,
-            D2D1::RectF(future.left + 14.0f, future.top + 14.0f, future.right - 14.0f, future.top + 32.0f), brush_text_primary_
-        );
-        render_target_->DrawText(
-            L"Threshold controls will live here when we add your high-usage warning rules.",
-            static_cast<UINT32>(wcslen(L"Threshold controls will live here when we add your high-usage warning rules.")),
-            format_status_,
-            D2D1::RectF(future.left + 14.0f, future.top + 40.0f, future.right - 14.0f, future.bottom - 12.0f), brush_text_secondary_
-        );
+#elif defined(WATCHMAN_LICENSE_ACTIVATION)
+    if (settings_section_ == license && !pending && !failed) {
+        ui.Text(RectF(mx + 18, m.Bottom() + 22, right, m.Bottom() + 58),
+#ifdef WATCHMAN_PRODUCTION
+            L"Dhoni Labs  /  Watchman Premium", ui.choice, ui.muted);
+#elif defined(WATCHMAN_CHECKOUT_REHEARSAL)
+            L"Dhoni Labs  /  Test checkout only", ui.choice, ui.muted);
+#else
+            L"Dhoni Labs  /  Sandbox activation", ui.choice, ui.muted);
+#endif
+        return;
     }
+#endif
+    const bool can_save = pending || failed;
+    const auto save = m.Save();
+    const auto message = SettingsSaveMessage();
+    if (pending || message) {
+        auto status = failed ? D2D1::ColorF(dark ? 0xFFABA5 : 0xB32E25)
+            : pending ? ui.muted : D2D1::ColorF(dark ? 0x6DDEB0 : 0x127450);
+        if (!pending && !failed) {
+            const float progress = FeedbackProgress(settings_saved_at_ms_, now, kSettingsSavedFadeMs);
+            // Keep the confirmation readable from its first frame.
+            const float initial = dark ? .72f : .94f;
+            status.a = initial + (1.f - initial) * progress;
+        }
+        const auto label = slim ? (failed ? L"Failed" : pending ? L"Edited" : L"Saved") : message ? message : L"Unsaved";
+        ui.Text(RectF(mx + 4, save.top, rail - 2, save.bottom), label, ui.choice, status, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    ui.Button(m.Defaults(), L"Defaults");
+    ui.Button(m.Undo(), L"Undo", false, pending);
+    ui.Button(save, failed ? L"Retry" : (save.right - save.left < 100 ? L"Save" : L"Save changes"),
+        can_save, can_save);
 }
 
 namespace {
@@ -8463,7 +8150,7 @@ void AppRenderer::RenderWidget(HWND hwnd, const DashboardSnapshot& dash_snap) {
         0,
         0,
         0,
-        FW_BOLD,
+        TaskbarWidgetLayout::default_font_weight,
         FALSE,
         FALSE,
         FALSE,
@@ -8614,12 +8301,22 @@ void AppRenderer::RenderWidget(HWND hwnd, const DashboardSnapshot& dash_snap) {
     std::wstringstream memory_text;
     memory_text << std::fixed << std::setprecision(0) << dash_snap.ram_usage_percent << L"%";
     frame.memory_text = WatchmanLiveReadings::MemoryReady(dash_snap, GetTickCount64()) ? memory_text.str() : L"--";
-    frame.text_color = frame.light_taskbar ? RGB(38, 49, 58) : RGB(255, 255, 255);
-    frame.upload_color = frame.light_taskbar ? RGB(209, 63, 131) : RGB(240, 125, 172);
-    frame.download_color = frame.light_taskbar ? RGB(0, 120, 212) : RGB(99, 214, 255);
-    frame.cpu_color = frame.light_taskbar ? RGB(164, 95, 0) : RGB(243, 182, 74);
-    frame.memory_color = frame.light_taskbar ? RGB(22, 122, 56) : RGB(134, 217, 108);
-    frame.font_family = UIStyle::FONT_MONO;
+    const auto palette = GetTaskbarDefaultColors(frame.light_taskbar);
+    COLORREF* colors[] = { &frame.text_color, &frame.upload_color, &frame.download_color, &frame.cpu_color, &frame.memory_color };
+    for (unsigned i = 0; i < TaskbarAppearance::color_count; ++i) {
+        const auto value = taskbar_appearance_.colors[i];
+        *colors[i] = value == TaskbarAppearance::automatic_color ? palette[i] : value;
+    }
+    frame.font = taskbar_appearance_.font;
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    frame.preview_paused = LicensePaused();
+    if (frame.preview_paused) {
+        frame.upload_text.clear();
+        frame.download_text.clear();
+        frame.cpu_text.clear();
+        frame.memory_text.clear();
+    }
+#endif
 
     if (widget_composition_failed_ && widget_gpu_retry_.Due(now, widget_gpu_retry_allowed_)) {
         WatchmanStartupDiagnostics::Record("graphics", "composition-retry");
@@ -8767,12 +8464,13 @@ void AppRenderer::RenderWidget(HWND hwnd, const DashboardSnapshot& dash_snap) {
             cleanup(); fail(error); return;
         }
 
-        const auto layout = TaskbarWidgetLayout::Get(static_cast<int>(width), static_cast<int>(height), frame.mode, frame.vertical, frame.dpi, frame.taskbar_edge);
-        const wchar_t* widget_font = UIStyle::FONT_MONO;
+        auto layout = TaskbarWidgetLayout::Get(static_cast<int>(width), static_cast<int>(height), frame.mode,
+            frame.vertical, frame.dpi, frame.taskbar_edge, frame.font);
+        const auto typography = TaskbarWidgetLayout::GetTypography(frame.font, layout.font_size, frame.dpi);
         font = CreateFontW(
-            -static_cast<int>(std::round(layout.font_size)), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            -static_cast<int>(std::round(typography.pixels)), 0, 0, 0, typography.weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, widget_font
+            DEFAULT_PITCH | FF_DONTCARE, typography.gdi_family
         );
         if (!font) {
             const DWORD error = GetLastError();
@@ -8790,11 +8488,11 @@ void AppRenderer::RenderWidget(HWND hwnd, const DashboardSnapshot& dash_snap) {
         const RECT bounds{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
 
         const COLORREF shadow = light_taskbar ? RGB(255, 255, 255) : RGB(0, 0, 0);
-        const COLORREF value_color = light_taskbar ? RGB(38, 49, 58) : RGB(255, 255, 255);
-        const COLORREF up_color = light_taskbar ? RGB(209, 63, 131) : RGB(240, 125, 172);
-        const COLORREF down_color = light_taskbar ? RGB(0, 120, 212) : RGB(99, 214, 255);
-        const COLORREF cpu_color = light_taskbar ? RGB(164, 95, 0) : RGB(243, 182, 74);
-        const COLORREF mem_color = light_taskbar ? RGB(22, 122, 56) : RGB(134, 217, 108);
+        const COLORREF value_color = frame.text_color;
+        const COLORREF up_color = frame.upload_color;
+        const COLORREF down_color = frame.download_color;
+        const COLORREF cpu_color = frame.cpu_color;
+        const COLORREF mem_color = frame.memory_color;
 
         const auto draw = [&](const std::wstring& text, const TaskbarWidgetLayout::Rect& area, COLORREF color, bool centered = false) {
             if (area.right <= area.left || area.bottom <= area.top) return;
@@ -8824,11 +8522,14 @@ void AppRenderer::RenderWidget(HWND hwnd, const DashboardSnapshot& dash_snap) {
             draw_aligned(fitted.value, fitted.unit.empty() ? combined : value);
             if (!fitted.unit.empty()) draw_aligned(fitted.unit, unit);
         };
-        if (layout.show_network) {
+        if (frame.preview_paused) {
+            draw(measure(L"Paused") <= static_cast<int>(width) ? L"Paused" : L"Off",
+                {0,0,static_cast<int>(width),static_cast<int>(height)}, value_color, true);
+        } else if (layout.show_network) {
             draw_rate(up_text, L"\u2191", layout.upload_arrow, layout.upload_value, layout.upload_unit, up_color);
             draw_rate(down_text, L"\u2193", layout.download_arrow, layout.download_value, layout.download_unit, down_color);
         }
-        if (layout.show_system) {
+        if (!frame.preview_paused && layout.show_system) {
             const auto draw_system = [&](const wchar_t* label, const std::wstring& value,
                                          TaskbarWidgetLayout::Rect label_area, const TaskbarWidgetLayout::Rect& value_area, COLORREF color) {
                 if (frame.vertical && !layout.split) {
@@ -8878,30 +8579,35 @@ void AppRenderer::RenderFloatingMonitor(HWND hwnd, HDC hdc, const DashboardSnaps
     const int height = bounds.bottom - bounds.top;
     if (width <= 0 || height <= 0) return;
 
+    // One reusable row at higher resolution keeps small glyphs smooth without
+    // supersampling the desktop, the panel or a second row of empty space.
+    constexpr int scale = 4;
+    const int stride = width * scale;
+    const int mask_height = FloatingMonitorLayout::RowHeight(floating_monitor_font_size_) * scale;
     FloatingMonitorSurface surface(hdc, width, height);
-    FloatingMonitorSurface mask(hdc, width, height);
+    FloatingMonitorSurface mask(hdc, stride, mask_height);
     if (!surface.pixels || !mask.pixels) return;
     const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
-    std::fill_n(mask.pixels, pixel_count, 0u);
-    std::fill_n(surface.pixels, pixel_count, 0u);
-    const bool transparent = floating_monitor_transparent_background_;
-    if (transparent) {
-        // A barely visible alpha keeps the entire strip draggable; pure alpha
-        // zero would make Windows pass clicks through the gaps between letters.
-        std::fill_n(surface.pixels, pixel_count, FloatingMonitorLayout::PremultipliedPixel(0, 0, 0, 1));
-    } else {
-        const COLORREF background = FloatingMonitorLayout::panel_background_color;
-        HGDIOBJ old_brush = SelectObject(mask.dc, GetStockObject(WHITE_BRUSH));
-        HGDIOBJ old_pen = SelectObject(mask.dc, GetStockObject(WHITE_PEN));
-        RoundRect(mask.dc, 0, 0, width, height, 12, 12);
-        GdiFlush();
-        SelectObject(mask.dc, old_brush);
-        SelectObject(mask.dc, old_pen);
-        for (size_t index = 0; index < pixel_count; ++index) {
-            const BYTE coverage = static_cast<BYTE>(mask.pixels[index] & 0xFFu);
-            surface.pixels[index] = FloatingMonitorLayout::PremultipliedPixel(
-                GetRValue(background), GetGValue(background), GetBValue(background),
-                (static_cast<unsigned>(coverage) * FloatingMonitorLayout::ClampOpacity(floating_monitor_opacity_) + 50u) / 100u);
+    // Keep transparent gaps draggable. Panel opacity never applies to the ink.
+    const unsigned alpha = floating_monitor_transparent_background_ ? 1u :
+        (255u * FloatingMonitorLayout::ClampOpacity(floating_monitor_opacity_) + 50u) / 100u;
+    const COLORREF background = FloatingMonitorLayout::panel_background_color;
+    const auto panel = [&](unsigned opacity) {
+        return FloatingMonitorLayout::PremultipliedPixel(
+            GetRValue(background), GetGValue(background), GetBValue(background), opacity);
+    };
+    std::fill_n(surface.pixels, pixel_count, panel(alpha));
+    if (!floating_monitor_transparent_background_) {
+        // Only the four corner squares need fractional edge coverage.
+        const int radius = std::min({8, width / 2, height / 2});
+        for (int y = 0; y < radius; ++y) for (int x = 0; x < radius; ++x) {
+            const float dx = radius - x - 0.5f, dy = radius - y - 0.5f;
+            const float coverage = std::clamp(radius + 0.5f - std::sqrt(dx * dx + dy * dy), 0.f, 1.f);
+            const DWORD pixel = panel(static_cast<unsigned>(alpha * coverage + 0.5f));
+            for (int row : {y, height - 1 - y}) {
+                surface.pixels[row * width + x] = pixel;
+                surface.pixels[row * width + width - 1 - x] = pixel;
+            }
         }
     }
 
@@ -8911,7 +8617,7 @@ void AppRenderer::RenderFloatingMonitor(HWND hwnd, HDC hdc, const DashboardSnaps
     const COLORREF download = floating_monitor_download_color_ == CLR_INVALID ? defaults[2] : floating_monitor_download_color_;
     // Grayscale antialiasing into a coverage mask, then tint once. No ClearType
     // color fringes, artificial stroke, or color-dependent contrast halo.
-    HFONT font = CreateFontW(-FloatingMonitorLayout::ClampFontSize(floating_monitor_font_size_), 0, 0, 0,
+    HFONT font = CreateFontW(-scale * FloatingMonitorLayout::ClampFontSize(floating_monitor_font_size_), 0, 0, 0,
         FloatingMonitorText::Value(floating_monitor_text_weight_), FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
         FloatingMonitorText::GdiFamily(floating_monitor_text_weight_));
@@ -8919,63 +8625,86 @@ void AppRenderer::RenderFloatingMonitor(HWND hwnd, HDC hdc, const DashboardSnaps
     HGDIOBJ old_font = SelectObject(mask.dc, font);
     const auto layout = FloatingMonitorLayout::Get(width, height, floating_monitor_font_size_,
         floating_monitor_show_cpu_, floating_monitor_show_memory_);
-    const auto draw_text = [&](const std::wstring& text, const FloatingMonitorLayout::Rect& area, COLORREF color, bool align_right) {
-        const RECT rect{ area.left, area.top, area.right, area.bottom };
-        const UINT flags = (align_right ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-        DrawLayeredWidgetText(mask.dc, mask.pixels, surface.pixels, pixel_count, bounds, text, rect, flags, color, 255);
+    SetBkMode(mask.dc, TRANSPARENT);
+    SetTextColor(mask.dc, RGB(255, 255, 255));
+    const auto draw_text = [&](const std::wstring& text, const FloatingMonitorLayout::Rect& area, COLORREF color) {
+        const int available = area.right - area.left - 2;
+        const int rows = std::min(area.bottom - area.top, mask_height / scale);
+        if (available <= 0 || rows <= 0 || text.empty()) return;
+
+        // A glyph can start before its nominal origin (especially Segoe UI
+        // Light's 8). Measure the actual ink on a padded row before fitting.
+        SIZE extent{};
+        const int length = static_cast<int>(text.size());
+        if (!GetTextExtentPoint32W(mask.dc, text.c_str(), length, &extent)) return;
+        constexpr int pad = 3 * scale;
+        const int scan = std::min(stride, static_cast<int>(extent.cx) + 2 * pad);
+        const RECT clear{0, 0, scan, rows * scale};
+        FillRect(mask.dc, &clear, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        if (!TextOutW(mask.dc, pad, (rows * scale - extent.cy) / 2, text.c_str(), length)) return;
+        GdiFlush();
+        int left = scan, right = 0;
+        for (int y = 0; y < rows * scale; ++y) {
+            const auto* row = mask.pixels + y * stride;
+            for (int x = 0; x < scan; ++x) {
+                if (row[x] & 0xffu) {
+                    left = std::min(left, x);
+                    right = std::max(right, x + 1);
+                }
+            }
+        }
+        if (right <= left) return;
+        // Preserve decimal digits and units. Only the widest rates need a
+        // slight horizontal fit. Average every input column, including both ends.
+        const int span = std::max(right - left, scale);
+        const int columns = std::min(available, (span + scale - 1) / scale);
+        const int source = std::min(scan - left, std::max(span, columns * scale));
+        for (int x = 0; x < columns; ++x) {
+            const int begin = left + x * source / columns;
+            const int end = left + (x + 1) * source / columns;
+            const int count = (end - begin) * scale;
+            for (int y = 0; y < rows; ++y) {
+                unsigned sum = 0;
+                for (int dy = 0; dy < scale; ++dy) {
+                    const auto* row = mask.pixels + (y * scale + dy) * stride;
+                    for (int sx = begin; sx < end; ++sx) sum += row[sx] & 0xffu;
+                }
+                auto* dst = surface.pixels + (area.top + y) * width + area.left + 1 + x;
+                const unsigned coverage = (sum + count / 2) / count;
+                // Compensate for sRGB blending at partially covered edges.
+                const auto ink = coverage + (coverage * (255u - coverage) + 255u) / 510u;
+                BlendWidgetPixel(dst, color, static_cast<BYTE>(ink));
+            }
+        }
     };
     const auto draw_speed = [&](double bytes_per_second, const FloatingMonitorLayout::Rect& area) {
-        if (!WatchmanLiveReadings::NetworkReady(dash_snap)) {
-            draw_text(L"--", area, primary, false);
-            return;
-        }
-        std::wstring text = FormatTaskbarSpeed(bytes_per_second, use_bits_per_second_);
-        const size_t separator = text.find(L' ');
-        const std::wstring unit = text.substr(separator + 1);
-        std::wstring number = text.substr(0, separator);
-        const auto fits = [&](const std::wstring& value) {
-            SIZE extent{};
-            return GetTextExtentPoint32W(mask.dc, value.c_str(), static_cast<int>(value.size()), &extent) &&
-                extent.cx <= area.right - area.left;
-        };
-        if (!fits(text)) text = number + unit;
-        if (!fits(text)) {
-            const size_t decimal = number.find(L'.');
-            if (decimal != std::wstring::npos) number.erase(decimal);
-            text = number + unit;
-        }
-        if (fits(text)) {
-            draw_text(text, area, primary, false);
-        } else {
-            // Even an unusually wide font must retain the unit. Only the
-            // numeric field may be clipped in this final fallback.
-            SIZE extent{};
-            GetTextExtentPoint32W(mask.dc, unit.c_str(), static_cast<int>(unit.size()), &extent);
-            const int split = std::max(area.left + 12, area.right - static_cast<int>(extent.cx));
-            auto numeric_area = area;
-            numeric_area.right = split - 2;
-            auto unit_area = area;
-            unit_area.left = split;
-            draw_text(number, numeric_area, primary, false);
-            draw_text(unit, unit_area, primary, true);
-        }
+        draw_text(WatchmanLiveReadings::NetworkReady(dash_snap)
+            ? FormatTaskbarSpeed(bytes_per_second, use_bits_per_second_) : L"--", area, primary);
     };
-    draw_text(L"UP", layout.upload_label, upload, false);
-    draw_speed(dash_snap.upload_speed_bps / 8.0, layout.upload_value);
-    draw_text(L"DN", layout.download_label, download, false);
-    draw_speed(dash_snap.download_speed_bps / 8.0, layout.download_value);
-    if (floating_monitor_show_cpu_) {
-        const COLORREF cpu = floating_monitor_cpu_color_ == CLR_INVALID ? defaults[3] : floating_monitor_cpu_color_;
-        draw_text(L"CPU", layout.cpu_label, cpu, false);
-        draw_text(FormatCpuUsage(dash_snap), layout.cpu_value, primary, false);
-    }
-    if (floating_monitor_show_memory_) {
-        const COLORREF memory = floating_monitor_memory_color_ == CLR_INVALID ? defaults[4] : floating_monitor_memory_color_;
-        draw_text(L"MEM", layout.memory_label, memory, false);
-        std::wostringstream text;
-        text << std::fixed << std::setprecision(0) << dash_snap.ram_usage_percent << L"%";
-        draw_text(WatchmanLiveReadings::MemoryReady(dash_snap, GetTickCount64()) ? text.str() : L"--",
-            layout.memory_value, primary, false);
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    if (LicensePaused()) {
+        draw_text(L"Paused", {4,layout.upload_value.top,width - 4,layout.upload_value.bottom}, primary);
+        draw_text(L"License", {4,layout.download_value.top,width - 4,layout.download_value.bottom}, primary);
+    } else
+#endif
+    {
+        draw_text(L"UP", layout.upload_label, upload);
+        draw_speed(dash_snap.upload_speed_bps / 8.0, layout.upload_value);
+        draw_text(L"DN", layout.download_label, download);
+        draw_speed(dash_snap.download_speed_bps / 8.0, layout.download_value);
+        if (floating_monitor_show_cpu_) {
+            const COLORREF cpu = floating_monitor_cpu_color_ == CLR_INVALID ? defaults[3] : floating_monitor_cpu_color_;
+            draw_text(L"CPU", layout.cpu_label, cpu);
+            draw_text(FormatCpuUsage(dash_snap), layout.cpu_value, primary);
+        }
+        if (floating_monitor_show_memory_) {
+            const COLORREF memory = floating_monitor_memory_color_ == CLR_INVALID ? defaults[4] : floating_monitor_memory_color_;
+            draw_text(L"MEM", layout.memory_label, memory);
+            std::wostringstream text;
+            text << std::fixed << std::setprecision(0) << dash_snap.ram_usage_percent << L"%";
+            draw_text(WatchmanLiveReadings::MemoryReady(dash_snap, GetTickCount64()) ? text.str() : L"--",
+                layout.memory_value, primary);
+        }
     }
     SelectObject(mask.dc, old_font);
     DeleteObject(font);
@@ -9033,7 +8762,7 @@ std::wstring AppRenderer::FormatAppTotalBytes(uint64_t bytes) {
 void AppRenderer::DrawCard(D2D1_RECT_F rect, bool hover_highlight, CardSurface surface) {
     if (!render_target_) return;
     (void)hover_highlight;
-    const float radius = effective_theme_ == ThemeMode::Light ? 24.0f : UIStyle::CORNER_RADIUS_LARGE;
+    const float radius = UIStyle::CORNER_RADIUS_LARGE;
     const auto rounded = D2D1::RoundedRect(rect, radius, radius);
     ID2D1LinearGradientBrush* warm = surface == CardSurface::Session ? brush_session_card_
         : (surface == CardSurface::Snapshot ? brush_snapshot_card_ : nullptr);
@@ -9058,6 +8787,12 @@ void AppRenderer::SetWidgetMode(TaskbarWidgetMode mode) {
 }
 
 void AppRenderer::LoadSettings() {
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+    license_.Load();
+    license_.Tick(std::time(nullptr));
+#elif defined(WATCHMAN_LICENSE_PREVIEW)
+    LoadLicenseDemo();
+#endif
     {
         Watchman::ScopedHKey updates;
         if (RegOpenKeyExW(HKEY_CURRENT_USER, WatchmanUpdates::preference_path, 0, KEY_QUERY_VALUE, updates.Put()) == ERROR_SUCCESS)
@@ -9113,7 +8848,11 @@ void AppRenderer::LoadSettings() {
         if (read_dword(L"FloatingMonitorOpacity", val)) floating_monitor_opacity_ = FloatingMonitorLayout::ClampOpacity(static_cast<int>(val));
         if (read_dword(L"FloatingMonitorX", val)) floating_monitor_x_ = static_cast<int>(static_cast<int32_t>(val));
         if (read_dword(L"FloatingMonitorY", val)) floating_monitor_y_ = static_cast<int>(static_cast<int32_t>(val));
-        // Legacy taskbar color/font overrides are intentionally ignored.
+        // New names avoid reviving unrelated legacy overrides.
+        if (read_dword(L"TaskbarAppearanceFont", val)) taskbar_appearance_.font = TaskbarAppearance::ReadFont(static_cast<int>(val));
+        const wchar_t* taskbar_color_keys[] = { L"TaskbarAppearanceValue", L"TaskbarAppearanceUpload", L"TaskbarAppearanceDownload", L"TaskbarAppearanceCpu", L"TaskbarAppearanceMemory" };
+        for (unsigned i = 0; i < TaskbarAppearance::color_count; ++i)
+            if (read_dword(taskbar_color_keys[i], val)) taskbar_appearance_.colors[i] = TaskbarAppearance::ReadColor(val);
         if (read_dword(L"FloatingTextColor", val)) floating_monitor_text_color_ = static_cast<COLORREF>(val);
         if (read_dword(L"FloatingUploadColor", val)) floating_monitor_upload_color_ = static_cast<COLORREF>(val);
         if (read_dword(L"FloatingDownloadColor", val)) floating_monitor_download_color_ = static_cast<COLORREF>(val);
@@ -9169,6 +8908,12 @@ void AppRenderer::LoadSettings() {
                 network_adapter_id_ = adapter_id.data();
             }
         }
+        wchar_t gpu_id[1024]{};
+        DWORD gpu_size = sizeof(gpu_id), gpu_type = 0;
+        if (RegQueryValueExW(hKey, L"MonitoredGpuId", nullptr, &gpu_type,
+                reinterpret_cast<BYTE*>(gpu_id), &gpu_size) == ERROR_SUCCESS &&
+            gpu_type == REG_SZ && gpu_size >= sizeof(wchar_t) && gpu_size % sizeof(wchar_t) == 0 &&
+            gpu_id[gpu_size / sizeof(wchar_t) - 1] == 0) monitored_gpu_id_ = gpu_id;
         if (read_dword(L"Theme", val)) {
             current_theme_ = UIStyle::NormalizeTheme(static_cast<int>(val));
             effective_theme_ = UIStyle::ResolveTheme(current_theme_, ReadWindowsLightTaskbarTheme());
@@ -9192,16 +8937,21 @@ void AppRenderer::LoadSettings() {
     saved_preferences_ = SavedPreferences{CapturePreferences(), floating_monitor_x_, floating_monitor_y_};
 }
 
-void AppRenderer::SaveSettings() {
+bool AppRenderer::SaveSettings() {
     const SavedPreferences current{CapturePreferences(), floating_monitor_x_, floating_monitor_y_};
     if (saved_preferences_ && saved_preferences_->values == current.values &&
-        saved_preferences_->x == current.x && saved_preferences_->y == current.y) return;
+        saved_preferences_->x == current.x && saved_preferences_->y == current.y) return true;
 #ifdef WATCHMAN_STARTUP_RECOVERY_TESTING
     // Owned fake-display/window tests must never modify the real user's HKCU.
     // Normal-EXE desktop smoke separately validates actual settings persistence.
+    if (test_fail_settings_write_) {
+        test_fail_settings_write_ = false;
+        saved_preferences_.reset();
+        return false;
+    }
     saved_preferences_ = current;
     ++test_settings_writes_;
-    return;
+    return true;
 #endif
     HKEY hKey;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Watchman", 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
@@ -9224,6 +8974,10 @@ void AppRenderer::SaveSettings() {
         const auto write_dword = [&](const wchar_t* name, DWORD value) {
             write_value(name, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
         };
+        write_dword(L"TaskbarAppearanceFont", static_cast<DWORD>(taskbar_appearance_.font));
+        const wchar_t* taskbar_color_keys[] = { L"TaskbarAppearanceValue", L"TaskbarAppearanceUpload", L"TaskbarAppearanceDownload", L"TaskbarAppearanceCpu", L"TaskbarAppearanceMemory" };
+        for (unsigned i = 0; i < TaskbarAppearance::color_count; ++i)
+            write_dword(taskbar_color_keys[i], taskbar_appearance_.colors[i]);
         write_dword(L"UnitModeBits", use_bits_per_second_ ? 1 : 0);
         write_dword(L"HideHardwareGauges", hide_hardware_gauges_ ? 1 : 0);
         write_dword(L"FloatingMonitor", floating_monitor_enabled_ ? 1 : 0);
@@ -9263,6 +9017,8 @@ void AppRenderer::SaveSettings() {
         write_dword(L"WarningDiskTempThreshold", static_cast<DWORD>(std::max(0, disk_temp_warning_threshold_)));
         write_dword(L"WarningMainboardTempEnabled", mainboard_temp_warning_enabled_ ? 1 : 0);
         write_dword(L"WarningMainboardTempThreshold", static_cast<DWORD>(std::max(0, mainboard_temp_warning_threshold_)));
+        write_value(L"MonitoredGpuId", REG_SZ, reinterpret_cast<const BYTE*>(monitored_gpu_id_.c_str()),
+            static_cast<DWORD>((monitored_gpu_id_.size() + 1) * sizeof(wchar_t)));
         const DWORD adapter_id_size = static_cast<DWORD>((network_adapter_id_.size() + 1) * sizeof(wchar_t));
         write_value(L"NetworkAdapterId", REG_SZ,
             reinterpret_cast<const BYTE*>(network_adapter_id_.c_str()),
@@ -9276,6 +9032,13 @@ void AppRenderer::SaveSettings() {
             sizeof(data_limit)
         );
         RegCloseKey(hKey);
-        if (saved) saved_preferences_ = current;
+        if (saved) {
+            saved_preferences_ = current;
+            return true;
+        }
+        // A failed batch may have changed some values, so the last successful
+        // snapshot can no longer be used to skip a retry.
+        saved_preferences_.reset();
     }
+    return false;
 }

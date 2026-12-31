@@ -193,13 +193,6 @@ void AddUdp6ConnectionCounts(std::unordered_map<uint32_t, uint32_t>& counts) {
     }
 }
 
-std::wstring ToLower(std::wstring value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](wchar_t ch) {
-        return static_cast<wchar_t>(towlower(ch));
-    });
-    return value;
-}
-
 std::wstring RemoveExecutableExtension(std::wstring value) {
     const size_t extension = value.find_last_of(L'.');
     if (extension != std::wstring::npos && extension > 0) {
@@ -209,6 +202,11 @@ std::wstring RemoveExecutableExtension(std::wstring value) {
 }
 
 std::wstring FindProcessNameInSnapshot(uint32_t pid) {
+#ifdef WATCHMAN_APP_TRACKER_TESTING
+    // A synthetic PID must never pick up the name of a real local process.
+    (void)pid;
+    return {};
+#else
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
         return L"";
@@ -227,15 +225,51 @@ std::wstring FindProcessNameInSnapshot(uint32_t pid) {
     }
     CloseHandle(snapshot);
     return name;
+#endif
 }
 
+// Only the metrics worker queries process metadata. Keep the ETW callback
+// cheap, and never reopen a PID later in response to an Explorer action.
+struct ProcessImage {
+    uint64_t created = 0;
+    std::wstring path;
+    bool running = false;
+};
+ProcessImage Inspect(uint32_t pid, const AppNetworkInfo& known) {
+    ProcessImage result;
+    if (pid == 0 || pid == 4) { result.running = pid == 4; return result; }
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return result;
+    FILETIME start{}, end{}, kernel{}, user{};
+    if (GetProcessTimes(process,&start,&end,&kernel,&user))
+        result.created = (uint64_t(start.dwHighDateTime) << 32) | start.dwLowDateTime;
+    DWORD status = 0;
+    result.running = GetExitCodeProcess(process,&status) && status == STILL_ACTIVE;
+    if (known.path.empty() || !result.created || result.created != known.created) {
+        std::wstring path(512,L'\0');
+        DWORD count = static_cast<DWORD>(path.size());
+        bool ok = QueryFullProcessImageNameW(process,0,path.data(),&count) != FALSE;
+        if (!ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+            path.resize(32768);
+            count = static_cast<DWORD>(path.size());
+            ok = QueryFullProcessImageNameW(process,0,path.data(),&count) != FALSE;
+        }
+        if (ok) { path.resize(count); result.path = std::move(path); }
+    }
+    CloseHandle(process);
+    return result;
+}
 } // namespace
 
 AppTracker::AppTracker() {
-    process_name_cache_[0] = L"Idle";
-    process_name_cache_[4] = L"System";
+#ifdef WATCHMAN_APP_TRACKER_TESTING
+    is_admin_ = true;
+    trace_session_state_ = AppTraceSessionState::Attached;
+    etw_consumer_connected_ = true;
+#else
     is_admin_ = IsRunningAsAdmin();
     StartEtwMonitoring();
+#endif
 }
 
 AppTracker::~AppTracker() {
@@ -471,17 +505,20 @@ VOID WINAPI AppTracker::EtwEventRecordCallback(PEVENT_RECORD record) {
     uint32_t size = 0;
     memcpy(&pid, payload, sizeof(pid));
     memcpy(&size, payload + sizeof(pid), sizeof(size));
-    if (pid <= 4 || size == 0) {
+    if (size == 0) {
         return;
     }
 
     auto* tracker = static_cast<AppTracker*>(record->UserContext);
-    tracker->AccumulateEtwTraffic(pid, is_upload, size);
+    // ProcessTrace converts times to FILETIME unless RAW_TIMESTAMP is set.
+    tracker->AccumulateEtwTraffic(pid == UINT32_MAX ? 0 : pid, is_upload, size,
+        static_cast<uint64_t>(record->EventHeader.TimeStamp.QuadPart));
 }
 
-void AppTracker::AccumulateEtwTraffic(uint32_t pid, bool upload, uint64_t bytes) {
+void AppTracker::AccumulateEtwTraffic(uint32_t pid, bool upload, uint64_t bytes, uint64_t timestamp) {
     std::lock_guard<std::mutex> lock(etw_pending_mutex_);
     auto& delta = etw_pending_[pid];
+    if (!delta.first_event || timestamp < delta.first_event) delta.first_event = timestamp;
     if (upload) {
         delta.upload_bytes += bytes;
     } else {
@@ -494,10 +531,15 @@ void AppTracker::Refresh(double total_system_download_bps, double total_system_u
     UNREFERENCED_PARAMETER(total_system_upload_bps);
 
     std::unordered_map<uint32_t, uint32_t> connection_counts;
+#ifdef WATCHMAN_APP_TRACKER_TESTING
+    for (const auto& [pid, image] : fixture_processes_)
+        if (image.connection_count) connection_counts[pid] = image.connection_count;
+#else
     AddTcp4ConnectionCounts(connection_counts);
     AddTcp6ConnectionCounts(connection_counts);
     AddUdp4ConnectionCounts(connection_counts);
     AddUdp6ConnectionCounts(connection_counts);
+#endif
 
     std::unordered_map<uint32_t, EtwTrafficDelta> pending_traffic;
     const bool bandwidth_available = IsBandwidthAvailable();
@@ -514,36 +556,67 @@ void AppTracker::Refresh(double total_system_download_bps, double total_system_u
     std::unordered_set<uint32_t> observed_pids;
     for (const auto& [pid, count] : connection_counts) {
         UNREFERENCED_PARAMETER(count);
-        if (pid > 4) {
-            observed_pids.insert(pid);
-        }
+        if (pid) observed_pids.insert(pid);
     }
     for (const auto& [pid, traffic] : pending_traffic) {
         UNREFERENCED_PARAMETER(traffic);
-        if (pid > 4) {
-            observed_pids.insert(pid);
-        }
+        if (pid) observed_pids.insert(pid);
     }
 
-    for (uint32_t pid : observed_pids) {
-        auto [tracked, inserted] = tracked_apps_.try_emplace(pid);
-        AppNetworkInfo& info = tracked->second;
-        if (inserted) {
-            info.pid = pid;
-            info.name = GetProcessName(pid);
-            last_active_tick_[pid] = now_ms;
-        } else if (info.name.empty() || info.name == L"Unknown") {
-            process_name_cache_.erase(pid);
-            info.name = GetProcessName(pid);
+    // When one interval straddles PID reuse, keep its bytes in Unattributed
+    // rather than giving a new executable the previous owner's traffic.
+    const auto update = [&](uint32_t pid, EtwTrafficDelta delta) {
+        auto& info = tracked_apps_[pid];
+#ifdef WATCHMAN_APP_TRACKER_TESTING
+        const auto& fixture = fixture_processes_.at(pid);
+        const ProcessImage image{fixture.created,fixture.path,fixture.is_running};
+#else
+        const auto image = Inspect(pid,info);
+#endif
+        // A short-lived or inaccessible process may have reused a known PID.
+        // Keep its bytes without carrying the previous executable's path forward.
+        const bool lost_identity = (info.created || !info.path.empty()) &&
+            !image.created && image.path.empty();
+        if ((lost_identity && (delta.download_bytes || delta.upload_bytes)) ||
+            WatchmanApps::PredatesProcess(delta.first_event,image.created)) {
+            auto& unknown = pending_traffic[0];
+            unknown.download_bytes += delta.download_bytes;
+            unknown.upload_bytes += delta.upload_bytes;
+            delta = {};
         }
-
+        if (lost_identity || (image.created && !info.name.empty() && image.created != info.created) ||
+            (!image.path.empty() && !info.path.empty() && image.path != info.path)) {
+            if (info.total_bytes) {
+                const auto id = WatchmanApps::Identity(info.path, pid, info.created);
+                auto& old = retired_[id];
+                old.name = info.name;
+                old.path = info.path;
+                old.pid = pid;
+                old.total_download_bytes += info.total_download_bytes;
+                old.total_upload_bytes += info.total_upload_bytes;
+                old.total_bytes = old.total_download_bytes + old.total_upload_bytes;
+                old.processes.push_back({pid,info.total_download_bytes,info.total_upload_bytes,false});
+                retired_activity_[id] = std::max(retired_activity_[id], last_active_tick_[pid]);
+            }
+            info = {};
+        }
+        if (info.name.empty()) {
+            info.pid = pid;
+            info.created = image.created;
+            if (pid == 0) info.name = L"Unattributed";
+            else if (pid == 4) info.name = L"System";
+            else if (image.path.empty()) info.name = FindProcessNameInSnapshot(pid);
+            if (info.name.empty()) info.name = L"Process " + std::to_wstring(pid);
+            last_active_tick_[pid] = now_ms;
+        }
+        if (!image.path.empty()) {
+            info.path = image.path;
+            info.name = RemoveExecutableExtension(WatchmanApps::FileName(info.path));
+        }
         const auto connection_it = connection_counts.find(pid);
         info.connection_count = connection_it == connection_counts.end() ? 0 : connection_it->second;
         info.is_system = pid == 0 || pid == 4;
-        info.is_running = info.connection_count > 0 || IsProcessRunning(pid);
-
-        const auto traffic_it = pending_traffic.find(pid);
-        const EtwTrafficDelta delta = traffic_it == pending_traffic.end() ? EtwTrafficDelta{} : traffic_it->second;
+        info.is_running = info.connection_count > 0 || image.running;
         if (bandwidth_available) {
             info.interval_download_bytes = delta.download_bytes;
             info.interval_upload_bytes = delta.upload_bytes;
@@ -576,6 +649,14 @@ void AppTracker::Refresh(double total_system_download_bps, double total_system_u
             info.download_speed_kbps = 0.0;
             info.upload_speed_kbps = 0.0;
         }
+    };
+    for (const auto pid : observed_pids) {
+        const auto it = pending_traffic.find(pid);
+        update(pid,it == pending_traffic.end() ? EtwTrafficDelta{} : it->second);
+    }
+    if (auto it = pending_traffic.find(0); it != pending_traffic.end()) {
+        observed_pids.insert(0);
+        update(0,it->second);
     }
 
     for (auto& [pid, info] : tracked_apps_) {
@@ -592,7 +673,11 @@ void AppTracker::Refresh(double total_system_download_bps, double total_system_u
                 info.activity_score = 0.0;
             }
             info.activity_score_kbps = info.activity_score;
-            info.is_running = IsProcessRunning(pid);
+#ifdef WATCHMAN_APP_TRACKER_TESTING
+            info.is_running = fixture_processes_.at(pid).is_running;
+#else
+            if (info.is_running && pid != 4) info.is_running = IsProcessRunning(pid);
+#endif
         }
 
         const auto last_active = last_active_tick_.find(pid);
@@ -601,7 +686,9 @@ void AppTracker::Refresh(double total_system_download_bps, double total_system_u
             : 0;
     }
 
-    std::unordered_map<std::wstring, AppNetworkInfo> grouped_apps;
+    auto grouped_apps = retired_;
+    for (auto& [key, archived] : grouped_apps)
+        archived.last_active_seconds = (now_ms - retired_activity_.at(key)) / 1000;
     for (const auto& [pid, info] : tracked_apps_) {
         UNREFERENCED_PARAMETER(pid);
         if (info.total_download_bytes == 0 && info.total_upload_bytes == 0 &&
@@ -611,17 +698,19 @@ void AppTracker::Refresh(double total_system_download_bps, double total_system_u
         }
 
         const std::wstring name = info.name.empty() ? L"Process " + std::to_wstring(info.pid) : info.name;
-        auto [entry, inserted] = grouped_apps.try_emplace(name);
+        auto [entry, inserted] = grouped_apps.try_emplace(WatchmanApps::Identity(info.path, pid, info.created));
         AppNetworkInfo& grouped = entry->second;
         if (inserted) {
             grouped.pid = info.pid;
             grouped.name = name;
+            grouped.path = info.path;
             grouped.last_active_seconds = info.last_active_seconds;
         } else if (info.last_active_seconds < grouped.last_active_seconds) {
             grouped.pid = info.pid;
             grouped.last_active_seconds = info.last_active_seconds;
         }
 
+        if (pid) grouped.processes.push_back({pid,info.total_download_bytes,info.total_upload_bytes,info.is_running});
         grouped.connection_count += info.connection_count;
         grouped.AddTrafficCounters(info);
         grouped.is_system = grouped.is_system || info.is_system;
@@ -645,74 +734,7 @@ void AppTracker::Refresh(double total_system_download_bps, double total_system_u
         active_apps_.push_back(std::move(app));
     }
 
-    const auto status_rank = [](const std::wstring& status) {
-        if (status == L"live") return 0;
-        if (status == L"background") return 1;
-        return 2;
-    };
-    std::sort(active_apps_.begin(), active_apps_.end(), [&](const AppNetworkInfo& left, const AppNetworkInfo& right) {
-        const int left_rank = status_rank(left.status);
-        const int right_rank = status_rank(right.status);
-        if (left_rank != right_rank) {
-            return left_rank < right_rank;
-        }
-        if (left.activity_score_kbps > right.activity_score_kbps + 0.05) {
-            return true;
-        }
-        if (right.activity_score_kbps > left.activity_score_kbps + 0.05) {
-            return false;
-        }
-        const uint64_t left_total = left.total_download_bytes + left.total_upload_bytes;
-        const uint64_t right_total = right.total_download_bytes + right.total_upload_bytes;
-        if (left_total != right_total) {
-            return left_total > right_total;
-        }
-        return ToLower(left.name) < ToLower(right.name);
-    });
-
-    CleanCache();
-}
-
-std::wstring AppTracker::GetProcessName(uint32_t pid) {
-    if (pid == 0) return L"Idle";
-    if (pid == 4) return L"System";
-
-    const auto cached = process_name_cache_.find(pid);
-    if (cached != process_name_cache_.end()) {
-        return cached->second;
-    }
-
-    std::wstring name;
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (process != nullptr) {
-        wchar_t path[MAX_PATH]{};
-        DWORD path_size = static_cast<DWORD>(std::size(path));
-        if (QueryFullProcessImageNameW(process, 0, path, &path_size)) {
-            const wchar_t* filename = PathFindFileNameW(path);
-            name = filename != nullptr && *filename != L'\0' ? filename : path;
-            name = RemoveExecutableExtension(std::move(name));
-        }
-        CloseHandle(process);
-    }
-
-    if (name.empty()) {
-        name = FindProcessNameInSnapshot(pid);
-    }
-    if (name.empty()) {
-        // Never merge unrelated protected processes into one "Unknown" row.
-        name = L"Process " + std::to_wstring(pid);
-    }
-
-    process_name_cache_[pid] = name;
-    return name;
-}
-
-void AppTracker::CleanCache() {
-    if (process_name_cache_.size() > 500) {
-        process_name_cache_.clear();
-        process_name_cache_[0] = L"Idle";
-        process_name_cache_[4] = L"System";
-    }
+    // WatchmanEngine sorts the final visible snapshot once by session bytes.
 }
 
 bool AppTracker::TerminateApp(uint32_t pid) {

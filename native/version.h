@@ -1,6 +1,7 @@
 #pragma once
 
-// Single source of truth for the native app's displayed and PE version.
+// Last stable version for the signed updater. The candidate's prerelease
+// resource comes from native-package.json so stable 2.0.3 remains an upgrade.
 #define WATCHMAN_VERSION_MAJOR 2
 #define WATCHMAN_VERSION_MINOR 0
 #define WATCHMAN_VERSION_PATCH 2

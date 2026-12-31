@@ -36,11 +36,6 @@ struct TextMeasure {
             CLEARTYPE_QUALITY, DEFAULT_PITCH, family);
         Check(dc && font, "Could not create text measurement resources");
         const HGDIOBJ previous = SelectObject(dc, font);
-        wchar_t actual[80]{};
-        GetTextFaceW(dc, 80, actual);
-        // On modern Windows / CI environments without desktop font session registration,
-        // GDI font substitution can match font family or family prefix or fallback.
-        const bool correct_face = (std::wcsstr(actual, family) != nullptr) || (std::wcscmp(actual, family) == 0);
         SIZE result{};
         const bool measured = GetTextExtentPoint32W(dc, text, static_cast<int>(std::wcslen(text)), &result) != FALSE;
         SelectObject(dc, previous);
@@ -64,20 +59,19 @@ void TextFit(TextMeasure& measure) {
         "Administrator action must fit its padded button");
     Check(measure.Measure(L"Session only; all captured adapters", L"Inter", FW_SEMIBOLD, UIStyle::TEXT_SMALL).cx <= 244,
         "App tooltip scope must fit its body");
-    const wchar_t* labels[] = {L"DASHBOARD", L"DATA", L"APPS", L"NETWORK", L"TOOLS"};
     for (float width : {UIStyle::MIN_WINDOW_WIDTH, UIStyle::WINDOW_WIDTH, 720.0f, 1000.0f}) {
         const auto tabs = MainContentLayout::GetTabbar(width);
+        if (width >= 484.f) Check(tabs.items[4].left + tabs.items[4].width == 474.f,
+            "Tabs must retain their original spacing even on a wide dashboard");
         for (int i = 0; i < 5; ++i) {
             const auto& item = tabs.items[i];
-            const float scale = item.width / MainContentLayout::tab_widths[i];
-            const float text_width = item.width - 38.0f * scale;
-            const auto text = measure.Measure(labels[i], L"Inter", FW_BOLD, UIStyle::TEXT_SMALL);
-            Check(text.cx <= text_width + 4.0f, "Larger tab label exceeds its reserved width");
+            const auto text = measure.Measure(MainContentLayout::tab_names[i], L"Inter", FW_BOLD, 12.f);
+            Check(text.cx + 20 + 6 <= item.width, "Centered tab icon and label must fit with padding");
             Check(item.left >= 0 && item.left + item.width <= width, "Tab escaped window");
         }
         const float side = std::clamp(width * 0.032f, 16.0f, 30.0f);
         const float content = width - side * 2.0f;
-        Check(measure.Measure(L"APP NETWORK ACTIVITY", L"Inter", FW_BOLD, 13.0f).cx
+        Check(measure.Measure(L"App network activity", L"Inter", FW_BOLD, 16.0f).cx
             <= content - MainContentLayout::app_admin_button_width - 14.0f, "App heading must leave room for administrator action");
         const auto columns = MainContentLayout::GetAppColumns(side, content);
         const float down_width = columns.download_right - columns.name_right - 14.0f;
