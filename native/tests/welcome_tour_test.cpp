@@ -59,19 +59,21 @@ void Navigation() {
         Check(!tour.Activate(Control::Next), "A stale input after closing must not reactivate a tour");
     }
     Tour tour; tour.Open();
+    static_assert(page_count == 4);
     for (int page = 0; page < page_count; ++page) {
         Check(tour.PageIndex() == page, "Pages must be visited in order");
-        Check(std::wcscmp(tour.NextLabel(), page + 1 == page_count ? L"Get started" : L"Next") == 0,
-            "Only the final page should offer Get started");
+        Check(std::wcscmp(tour.NextLabel(), page + 1 == page_count ? L"Open dashboard" : L"Next") == 0,
+            "Only the final page should offer Open dashboard");
         if (page == page_count - 1) {
+            Check(std::wcscmp(tour.NextLabel(false), L"Done") == 0, "Replay should preserve the current page");
             tour.Activate(Control::Back);
             Check(tour.PageIndex() == page - 1 && tour.SeenVersion() == 0, "Back must not acknowledge completion");
             tour.Activate(Control::Next);
         }
         Check(tour.Activate(Control::Next) == (page == page_count - 1),
-            "Only Get started, not an intermediate Next, may write the seen marker");
+            "Only Open dashboard, not an intermediate Next, may write the seen marker");
     }
-    Check(!tour.IsOpen() && tour.SeenVersion() == version, "Get started must finish on the current page count");
+    Check(!tour.IsOpen() && tour.SeenVersion() == version, "Open dashboard must finish on the current page count");
     tour.Open();
     for (int cycle = 0; cycle < 10; ++cycle) {
         Check(tour.Focused() == Control::Next, "First page's default keyboard target must be Next");
@@ -86,14 +88,14 @@ void Navigation() {
 }
 
 void PlainCopyAndRealMonitorSamples() {
-    const std::wstring admin = pages[2].text[Description];
+    const std::wstring admin = pages[1].text[Description];
     Check(admin.find(L"as administrator") != std::wstring::npos && admin.find(L"each app") != std::wstring::npos
         && admin.find(L"upload") != std::wstring::npos && admin.find(L"download") != std::wstring::npos,
         "Apps page must plainly explain administrator access for each app's upload and download");
-    const std::wstring instruction = pages[2].text[TipBody];
-    Check(instruction.find(L"Apps") != std::wstring::npos && instruction.find(L"Run as administrator") != std::wstring::npos
-        && instruction.find(L"If capture") == std::wstring::npos,
-        "Apps instructions must name the button, not give a vague conditional permission tip");
+    Check(admin.find(L"Apps") != std::wstring::npos && admin.find(L"Run as administrator") != std::wstring::npos &&
+        admin.find(L"when available") != std::wstring::npos, "Apps instructions must name the button and qualify file location access");
+    Check(std::wstring(pages[2].text[Description]).find(L"Double-click") != std::wstring::npos &&
+        std::wstring(pages[3].text[Description]).find(L"Exit") != std::wstring::npos, "Widget and tray gestures must be explained");
     Check(std::wstring(taskbar_caption).find(L"sample") != std::wstring::npos
         && std::wstring(floating_caption).find(L"sample") != std::wstring::npos,
         "The realistic previews must be explicitly labelled as sample, not live, readings");
@@ -115,7 +117,7 @@ void PlainCopyAndRealMonitorSamples() {
 void Geometry() {
     for (float width : {320.0f, 360.0f, 400.0f, 460.0f, 560.0f, 720.0f, 1000.0f}) {
         for (float height : {400.0f, 460.0f, 550.0f, 650.0f, 820.0f}) {
-            const auto layout = GetLayout(width, height);
+            const auto layout = GetLayout(width, height, page_count - 1);
             const Rect window{0, 0, width, height};
             Check(Inside(layout.card, window), "Welcome must remain inside the available app window");
             for (const auto& bounds : {layout.brand, layout.step, layout.body, layout.skip, layout.back, layout.next}) {
@@ -125,22 +127,23 @@ void Geometry() {
             Check(layout.body.bottom + 28 <= layout.next.top && layout.back.right < layout.next.left,
                 "Scrolling copy, Back and Next must not overlap");
             Check(Height(layout.next) >= 40 && Height(layout.back) >= 40, "Navigation buttons need comfortable click targets");
-            Check(layout.brand.right < layout.skip.left && layout.step.right < layout.skip.left,
-                "Branding and the page counter must leave space for Skip");
+            Check(layout.brand.right < layout.skip.left && layout.step.right < layout.back.left,
+                "Brand and progress must leave room for actions");
             Check(HitTest(layout, 0, layout.back.left + 2, layout.back.top + 2) == Control::None,
                 "An invisible Back button must not be clickable");
             for (int page = 0; page < page_count; ++page) {
-                Check(HitTest(layout, page, layout.skip.left + 1, layout.skip.top + 1) == Control::Skip &&
-                      HitTest(layout, page, layout.next.left + 1, layout.next.top + 1) == Control::Next,
+                const auto current = GetLayout(width, height, page);
+                Check(HitTest(current, page, current.skip.left + 1, current.skip.top + 1) == Control::Skip &&
+                      HitTest(current, page, current.next.left + 1, current.next.top + 1) == Control::Next,
                     "Drawn Skip and Next controls must share their hit geometry");
-                Check(HitTest(layout, page, 0, 0) == Control::None &&
-                      HitTest(layout, page, layout.illustration.left, layout.illustration.top) == Control::None,
+                Check(HitTest(current, page, 0, 0) == Control::None &&
+                      HitTest(current, page, current.illustration.left, current.illustration.top) == Control::None,
                     "Outside clicks and decorative illustrations must not activate anything");
             }
-            if (Height(layout.illustration) > 0) {
-                const auto previews = GetMonitorPreviews(layout.illustration);
+            for (float motion : {0.f, .5f, 1.f}) {
+                const auto previews = GetMonitorPreviews(layout.illustration, motion);
                 Check(previews.scale > 0 && previews.scale <= 1, "Monitor samples must scale together without enlarging text");
-                for (const auto& bounds : {previews.taskbar_label, previews.taskbar, previews.floating_label, previews.floating}) {
+                for (const auto& bounds : {previews.taskbar_label, previews.taskbar, previews.floating_label, previews.floating, previews.strip}) {
                     Check(Inside(bounds, layout.illustration), "Both sample monitors and their captions must stay in the illustration");
                 }
                 const auto taskbar = TaskbarWidgetLayout::PreferredSize(TaskbarWidgetMode::All, false, 36, 96);
@@ -151,31 +154,25 @@ void Geometry() {
                     && Near(Height(previews.floating), FloatingMonitorLayout::Height() * previews.scale),
                     "Floating sample must use the real default network/CPU/memory dimensions");
                 Check(previews.taskbar_label.bottom < previews.taskbar.top && previews.floating_label.bottom < previews.floating.top
-                    && previews.taskbar.right < previews.floating.left,
+                    && previews.floating.bottom < previews.taskbar_label.top && Inside(previews.taskbar, previews.strip),
                     "Monitor samples and captions must remain clearly separated");
                 if (width >= 460 && height >= 650) Check(Near(previews.scale, 1),
                     "Both monitors must be shown at their real text size on supported windows");
             }
-            for (const auto heights : {std::array<float, text_count>{32, 36, 18, 52, 28},
-                                      std::array<float, text_count>{64, 72, 36, 144, 56}}) {
+            for (const auto heights : {std::array<float, text_count>{32, 66},
+                                      std::array<float, text_count>{64, 150}}) {
                 const auto top = GetContent(layout, heights, -100);
                 const auto end = GetContent(layout, heights, 100000);
                 Check(top.scroll == 0 && Near(top.text[Title].top, layout.body.top), "Tour copy must begin at the top of the viewport");
-                Check(Near(end.scroll, end.scroll_max) && end.text[Footnote].bottom <= layout.body.bottom + 0.02f,
+                Check(Near(end.scroll, end.scroll_max) && end.text[Description].bottom <= layout.body.bottom + 0.02f,
                     "All wrapped copy must be reachable above the fixed navigation buttons");
-                Check(Inside(top.text[TipTitle], top.tip_card) && Inside(top.text[TipBody], top.tip_card),
-                    "Wrapped floating/tray/admin tip must remain inside its own callout");
                 for (int index = 1; index < text_count; ++index) Check(
                     top.text[static_cast<size_t>(index)].top > top.text[static_cast<size_t>(index - 1)].bottom,
                     "Measured welcome paragraphs must not overlap");
             }
         }
     }
-    for (float modal_width : {360.0f, 400.0f, 440.0f, 500.0f}) {
-        const auto replay = ReplayButton(10, 10, modal_width);
-        Check(replay.right < 10 + modal_width - 40 && replay.left > 10 + 150,
-            "Replay button must not overlap the Settings title or close button");
-    }
+
 }
 } // namespace
 int main() {

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Watchman LANGUAGES C CXX)
+project(Watchman VERSION 2.0.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,16 +13,35 @@ if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
+# Package and executable must refer to the same candidate. Keep the updater's
+# stable comparison baseline in version.h until the final release.
+set(package_path "${CMAKE_CURRENT_SOURCE_DIR}/../src-tauri/native-package.json")
+set(pin_path "${CMAKE_CURRENT_SOURCE_DIR}/packaging/watchman-production-public-key.txt")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${package_path}" "${pin_path}")
+file(READ "${package_path}" package)
+string(JSON WATCHMAN_PE_VERSION GET "${package}" version)
+string(JSON WATCHMAN_PUBLISHER GET "${package}" bundle publisher)
+if(NOT WATCHMAN_PE_VERSION STREQUAL "${PROJECT_VERSION}-rc.1" OR NOT WATCHMAN_PUBLISHER STREQUAL "Dhoni Labs")
+    message(FATAL_ERROR "Unexpected Watchman release candidate metadata")
+endif()
+set(WATCHMAN_PE_NUMBERS "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
+file(READ "${pin_path}" issuer_key)
+string(STRIP "${issuer_key}" issuer_key)
+string(LENGTH "${issuer_key}" issuer_key_length)
+if(NOT issuer_key_length EQUAL 128 OR NOT issuer_key MATCHES "^[0-9a-f]+$")
+    message(FATAL_ERROR "Invalid Watchman public verification key")
+endif()
+configure_file(watchman_version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/watchman_version.rc" @ONLY)
+
 # Source files
 set(SOURCES
-    update.cpp
-    legacy_migration.cpp
     app_version.cpp
     update_policy.cpp
     update_checker.cpp
     update_worker.cpp
     main.cpp
     renderer.cpp
+    watchman_popup.cpp
     metrics.cpp
     gpu_monitor.cpp
     temperature_monitor.cpp
@@ -43,11 +62,16 @@ set(SOURCES
     startup_registration_worker.cpp
     tray_registration_worker.cpp
     watchman_resources.rc
-    watchman.manifest
 )
 
+if(WIN32)
+    # Share the compatibility manifest with the native recovery test: without
+    # Windows 8+ awareness, UpdateLayeredWindow rejects our layered child HWND.
+    # No requestedExecutionLevel override: normal asInvoker startup is unchanged.
+    list(APPEND SOURCES "${CMAKE_CURRENT_BINARY_DIR}/watchman_version.rc" watchman.manifest)
+endif()
+
 set(HEADERS
-    renderer.h
     app_version.h
     update_policy.h
     update_checker.h
@@ -55,9 +79,15 @@ set(HEADERS
     update_notification.h
     update_presentation.h
     settings_header_layout.h
+    renderer.h
+    watchman_popup.h
     floating_monitor_settings_layout.h
     floating_monitor_layout.h
     floating_monitor_text.h
+    taskbar_widget_layout.h
+    taskbar_appearance.h
+    taskbar_widget_mode.h
+    widget_compositor.h
     widget_runtime.h
     widget_recovery_policy.h
     live_readings.h
@@ -68,16 +98,12 @@ set(HEADERS
     startup_registration_policy.h
     tray_registration.h
     main_graphics_policy.h
-    gpu_monitor.h
-    history_files.h
-    history_profile.h
-    ui_responsiveness.h
-    traffic_export.h
-    taskbar_widget_layout.h
-    taskbar_widget_mode.h
-    widget_compositor.h
     bundled_fonts.h
     metrics.h
+    gpu_monitor.h
+    gpu_policy.h
+    history_profile.h
+    ui_responsiveness.h
     temperature_monitor.h
     temperature_provider.h
     temperature_sensors.h
@@ -86,12 +112,12 @@ set(HEADERS
     ping_tester.h
     diagnostics.h
     storage.h
+    traffic_export.h
     ui_style.h
     speed_tester.h
     engine.h
     snapshots.h
     resource.h
-    version.h
     telemetry_math.h
     network_test_protocol.h
     light_theme_reference.h
@@ -109,10 +135,16 @@ set(HEADERS
     scoped_handle.h
 )
 
-# Add executable target (GUI app, no console window in Release)
-add_executable(Watchman WIN32 ${SOURCES} ${HEADERS})
+# The installed app uses the signed updater and production activation.
+# The preview UI is compiled only into test executables.
+list(APPEND SOURCES legacy_migration.cpp update.cpp)
+add_executable(Watchman WIN32 ${SOURCES} ${HEADERS} license_activation.cpp license_offer.cpp)
+target_include_directories(Watchman PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(Watchman PRIVATE WATCHMAN_INSTALLED_TEST=1
+    WATCHMAN_LICENSE_ACTIVATION=1 WATCHMAN_PRODUCTION=1 WATCHMAN_ACTIVATION_PUBLIC_KEY="${issuer_key}")
+target_link_libraries(Watchman PRIVATE bcrypt.lib)
 
-# Shared Windows SDK dependencies for the shipped app and owned-window recovery test.
+# Link necessary Windows SDK libraries
 set(WATCHMAN_PLATFORM_LIBRARIES
     version.lib
     crypt32.lib
@@ -148,24 +180,6 @@ set_target_properties(Watchman PROPERTIES
     VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
-# The release executable embeds its icon, logo, and Watchman font families.
-# No separate font installer or runtime package is required.
-install(TARGETS Watchman RUNTIME DESTINATION .)
-install(FILES PORTABLE_README.txt DESTINATION .)
-file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version.h" WATCHMAN_VERSION_DEFINITION
-    REGEX "^#define WATCHMAN_VERSION_TEXT \"[0-9]+\\.[0-9]+\\.[0-9]+\"$")
-if(NOT WATCHMAN_VERSION_DEFINITION)
-    message(FATAL_ERROR "Could not read WATCHMAN_VERSION_TEXT from version.h")
-endif()
-string(REGEX REPLACE
-    "^#define WATCHMAN_VERSION_TEXT \"([0-9]+\\.[0-9]+\\.[0-9]+)\"$"
-    "\\1" WATCHMAN_APP_VERSION "${WATCHMAN_VERSION_DEFINITION}")
-set(CPACK_PACKAGE_NAME "Watchman")
-set(CPACK_PACKAGE_VERSION "${WATCHMAN_APP_VERSION}")
-set(CPACK_PACKAGE_FILE_NAME "Watchman-${WATCHMAN_APP_VERSION}-win64-portable")
-set(CPACK_GENERATOR "ZIP")
-include(CPack)
-
 # Add Gradient Demo target
 add_executable(GradientDemo WIN32 ui_gradient_demo/Direct2D_Gradient_Demo.cpp)
 target_link_libraries(GradientDemo PRIVATE d2d1.lib dwrite.lib dwmapi.lib user32.lib shell32.lib)
@@ -174,21 +188,24 @@ target_link_libraries(GradientDemo PRIVATE d2d1.lib dwrite.lib dwmapi.lib user32
 # Windows runner data. It must never become a synthetic/offline CTest.
 option(WATCHMAN_BUILD_RUNTIME_SMOKE "Build the disposable Windows runtime-smoke probe" OFF)
 if(WIN32 AND WATCHMAN_BUILD_RUNTIME_SMOKE)
-    add_executable(WatchmanRuntimeSmoke
-        tests/runtime_smoke_probe.cpp
-        engine.cpp startup_diagnostics.cpp metrics.cpp gpu_monitor.cpp
-        temperature_monitor.cpp temperature_provider.cpp app_tracker.cpp
-        ping_tester.cpp diagnostics.cpp storage.cpp traffic_export.cpp sqlite3.c speed_tester.cpp)
-    target_include_directories(WatchmanRuntimeSmoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(WatchmanRuntimeSmoke PRIVATE
-        iphlpapi ws2_32 windowsapp shlwapi wlanapi winhttp user32 advapi32
-        dxgi pdh powrprof shell32 ole32 gdi32)
+    set(monitor_probe_sources
+        engine.cpp startup_diagnostics.cpp metrics.cpp gpu_monitor.cpp temperature_monitor.cpp temperature_provider.cpp
+        app_tracker.cpp ping_tester.cpp diagnostics.cpp storage.cpp traffic_export.cpp sqlite3.c speed_tester.cpp)
+    add_executable(WatchmanRuntimeSmoke tests/runtime_smoke_probe.cpp ${monitor_probe_sources})
+    add_executable(TrialMonitoringProbe EXCLUDE_FROM_ALL tests/trial_monitoring_probe.cpp ${monitor_probe_sources})
+    # No ETW session is started or shared with the installed app during this check.
+    target_compile_definitions(TrialMonitoringProbe PRIVATE WATCHMAN_APP_TRACKER_TESTING=1)
+    foreach(probe WatchmanRuntimeSmoke TrialMonitoringProbe)
+        target_include_directories(${probe} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(${probe} PRIVATE
+            iphlpapi ws2_32 windowsapp shlwapi wlanapi winhttp user32 advapi32
+            dxgi pdh powrprof shell32 ole32 gdi32)
+    endforeach()
 endif()
 
 include(CTest)
 if(BUILD_TESTING)
     find_package(Threads REQUIRED)
-
     add_executable(TrayRegistrationTest tests/tray_registration_test.cpp tray_registration_worker.cpp)
     target_include_directories(TrayRegistrationTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(TrayRegistrationTest PRIVATE Threads::Threads)
@@ -217,10 +234,11 @@ if(BUILD_TESTING)
         target_link_libraries(UpdateWindowsTest PRIVATE dwrite gdi32 advapi32 shell32)
         add_test(NAME UpdateWindows COMMAND UpdateWindowsTest)
 
-        add_executable(UpdateCheckerTest tests/update_checker_test.cpp update_checker.cpp update_policy.cpp app_version.cpp)
+        add_executable(UpdateCheckerTest tests/update_checker_test.cpp update_checker.cpp update_policy.cpp app_version.cpp license_offer.cpp)
         target_include_directories(UpdateCheckerTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-        target_compile_definitions(UpdateCheckerTest PRIVATE WATCHMAN_UPDATE_CHECKING_TESTING=1)
-        target_link_libraries(UpdateCheckerTest PRIVATE winhttp ws2_32 version)
+        target_compile_definitions(UpdateCheckerTest PRIVATE WATCHMAN_UPDATE_CHECKING_TESTING=1 WATCHMAN_OFFER_TEST=1)
+        target_compile_definitions(UpdateCheckerTest PRIVATE WATCHMAN_LICENSE_ACTIVATION=1 WATCHMAN_PRODUCTION=1)
+        target_link_libraries(UpdateCheckerTest PRIVATE winhttp ws2_32 version windowsapp)
         add_test(NAME UpdateChecker COMMAND UpdateCheckerTest)
         set_tests_properties(UpdateChecker PROPERTIES TIMEOUT 30)
 
@@ -257,9 +275,15 @@ if(BUILD_TESTING)
     add_test(NAME ResponsivenessPolicy COMMAND ResponsivenessPolicyTest)
 
     if(WIN32)
+        # Passive live comparison. Explicit opt-in, never run as an offline test.
+        add_executable(WatchmanMetricsProbe EXCLUDE_FROM_ALL tests/metrics_accuracy_probe.cpp
+            metrics.cpp gpu_monitor.cpp temperature_monitor.cpp temperature_provider.cpp startup_diagnostics.cpp)
+        target_include_directories(WatchmanMetricsProbe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(WatchmanMetricsProbe PRIVATE ${WATCHMAN_PLATFORM_LIBRARIES})
+
         add_executable(GpuMonitorTest tests/gpu_monitor_test.cpp gpu_monitor.cpp startup_diagnostics.cpp)
         target_include_directories(GpuMonitorTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-        target_link_libraries(GpuMonitorTest PRIVATE dxgi pdh ole32)
+        target_link_libraries(GpuMonitorTest PRIVATE dxgi pdh ole32 gdi32)
         add_test(NAME GpuMonitor COMMAND GpuMonitorTest)
         set_tests_properties(GpuMonitor PROPERTIES TIMEOUT 15)
 
@@ -270,14 +294,33 @@ if(BUILD_TESTING)
         add_test(NAME SpeedTesterLifecycle COMMAND SpeedTesterLifecycleTest)
         set_tests_properties(SpeedTesterLifecycle PROPERTIES TIMEOUT 45)
 
-        # Compile-time faults are confined to windows owned by this test process.
+        # Compile-time faults cannot be enabled in the shipped executable.
+        # These tests create/destroy only windows owned by the test process.
         add_executable(StartupRecoveryTest tests/startup_recovery_test.cpp ${SOURCES})
         target_include_directories(StartupRecoveryTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         target_compile_definitions(StartupRecoveryTest PRIVATE
-            WATCHMAN_TASKBAR_TESTING=1 WATCHMAN_RENDER_TESTING=1 WATCHMAN_STARTUP_RECOVERY_TESTING=1)
+            WATCHMAN_TASKBAR_TESTING=1 WATCHMAN_RENDER_TESTING=1 WATCHMAN_STARTUP_RECOVERY_TESTING=1 WATCHMAN_LICENSE_PREVIEW=1)
         target_link_libraries(StartupRecoveryTest PRIVATE ${WATCHMAN_PLATFORM_LIBRARIES})
         add_test(NAME StartupRecovery COMMAND StartupRecoveryTest)
         set_tests_properties(StartupRecovery PROPERTIES TIMEOUT 45)
+    endif()
+
+    add_executable(LicensePreviewTest tests/license_preview_test.cpp)
+    target_include_directories(LicensePreviewTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(LicensePreviewTest PRIVATE WATCHMAN_LICENSE_PREVIEW=1)
+    add_test(NAME LicensePreview COMMAND LicensePreviewTest)
+
+    if(WIN32)
+        add_executable(LicenseActivationTest tests/license_activation_test.cpp license_activation.cpp)
+        target_include_directories(LicenseActivationTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(LicenseActivationTest PRIVATE bcrypt.lib crypt32.lib advapi32.lib winhttp.lib)
+        add_test(NAME LicenseActivation COMMAND LicenseActivationTest)
+        add_executable(LicenseActivationScreenTest tests/license_activation_screen_test.cpp license_activation.cpp)
+        target_include_directories(LicenseActivationScreenTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(LicenseActivationScreenTest PRIVATE bcrypt.lib crypt32.lib advapi32.lib winhttp.lib)
+        add_test(NAME LicenseActivationScreen COMMAND LicenseActivationScreenTest)
+        target_compile_definitions(LicenseActivationTest PRIVATE WATCHMAN_PRODUCTION=1)
+        target_compile_definitions(LicenseActivationScreenTest PRIVATE WATCHMAN_PRODUCTION=1)
     endif()
 
     add_executable(SettingsHeaderLayoutTest tests/settings_header_layout_test.cpp)
@@ -290,6 +333,12 @@ if(BUILD_TESTING)
         target_sources(AppVersionTest PRIVATE tests/app_version_resource_test.rc)
         target_compile_definitions(AppVersionTest PRIVATE WATCHMAN_VERSION_RESOURCE_TEST=1)
         target_link_libraries(AppVersionTest PRIVATE version)
+
+        add_executable(AppVersionPreviewTest tests/app_version_test.cpp app_version.cpp tests/app_version_resource_test.rc)
+        target_include_directories(AppVersionPreviewTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_definitions(AppVersionPreviewTest PRIVATE WATCHMAN_VERSION_RESOURCE_TEST=1 WATCHMAN_VERSION_PREVIEW_TEST=1)
+        target_link_libraries(AppVersionPreviewTest PRIVATE version)
+        add_test(NAME AppVersionPreview COMMAND AppVersionPreviewTest)
 
         add_executable(AppVersionUnversionedTest tests/app_version_test.cpp app_version.cpp)
         target_include_directories(AppVersionUnversionedTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -315,6 +364,7 @@ if(BUILD_TESTING)
         WATCHMAN_PROTOCOL_PROBE WATCHMAN_PROTOCOL_PROBE_MAJOR=2
         WATCHMAN_PROTOCOL_PROBE_MINOR=0 WATCHMAN_PROTOCOL_PROBE_PATCH=1)
     target_link_libraries(WatchmanUpdateProtocolProbeV201 PRIVATE crypt32 version shell32 ole32 winhttp)
+
     add_executable(FloatingMonitorSettingsLayoutTest tests/floating_monitor_settings_layout_test.cpp)
     target_include_directories(FloatingMonitorSettingsLayoutTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(FloatingMonitorSettingsLayoutTest PRIVATE gdi32)
@@ -349,6 +399,10 @@ if(BUILD_TESTING)
         add_test(NAME SettingsTextLayout COMMAND SettingsTextLayoutTest)
     endif()
 
+    add_executable(TaskbarAppearanceTest tests/taskbar_appearance_test.cpp)
+    target_include_directories(TaskbarAppearanceTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME TaskbarAppearance COMMAND TaskbarAppearanceTest)
+
     add_executable(TaskbarWidgetLayoutTest tests/taskbar_widget_layout_test.cpp)
     target_include_directories(TaskbarWidgetLayoutTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     if(WIN32)
@@ -356,6 +410,10 @@ if(BUILD_TESTING)
         target_link_libraries(TaskbarWidgetLayoutTest PRIVATE dwrite gdi32)
     endif()
     add_test(NAME TaskbarWidgetLayoutTest COMMAND TaskbarWidgetLayoutTest)
+
+    add_executable(GpuPolicyTest tests/gpu_policy_test.cpp)
+    target_include_directories(GpuPolicyTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME GpuPolicy COMMAND GpuPolicyTest)
 
     add_executable(TelemetryMathTest tests/telemetry_math_test.cpp)
     target_include_directories(TelemetryMathTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -375,6 +433,15 @@ if(BUILD_TESTING)
     target_link_libraries(HistoryStorageTest PRIVATE shell32 ole32)
     add_test(NAME HistoryStorage COMMAND HistoryStorageTest)
 
+    if(WIN32)
+        add_executable(InstalledProfileTest tests/installed_profile_test.cpp
+            legacy_migration.cpp storage.cpp traffic_export.cpp sqlite3.c license_activation.cpp)
+        target_include_directories(InstalledProfileTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_definitions(InstalledProfileTest PRIVATE WATCHMAN_PRODUCTION=1)
+        target_link_libraries(InstalledProfileTest PRIVATE advapi32 shell32 ole32 bcrypt crypt32 winhttp)
+        add_test(NAME InstalledProfile COMMAND InstalledProfileTest)
+    endif()
+
     add_executable(NetworkTestProtocolTest tests/network_test_protocol_test.cpp)
     target_include_directories(NetworkTestProtocolTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME NetworkTestProtocol COMMAND NetworkTestProtocolTest)
@@ -393,7 +460,9 @@ if(BUILD_TESTING)
     add_test(NAME AppTrafficPresentation COMMAND AppTrafficPresentationTest)
 
     if(WIN32)
-        add_executable(AppTrackerCountersTest tests/app_tracker_counters_test.cpp)
+        add_executable(AppTrackerCountersTest tests/app_tracker_counters_test.cpp app_tracker.cpp)
+        target_compile_definitions(AppTrackerCountersTest PRIVATE WATCHMAN_APP_TRACKER_TESTING=1)
+        target_link_libraries(AppTrackerCountersTest PRIVATE iphlpapi advapi32 shlwapi ws2_32)
         target_include_directories(AppTrackerCountersTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME AppTrackerCounters COMMAND AppTrackerCountersTest)
     endif()

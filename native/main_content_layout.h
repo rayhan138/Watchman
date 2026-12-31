@@ -4,6 +4,7 @@
 
 // Main-window geometry only. Compact monitor layouts have their own type scale.
 namespace MainContentLayout {
+inline constexpr const wchar_t* tab_names[] = {L"Dashboard", L"Data", L"Apps", L"Network", L"Tools"};
 inline constexpr float tab_widths[] = {116.0f, 72.0f, 78.0f, 100.0f, 82.0f};
 inline constexpr float tab_side = 10.0f;
 inline constexpr float tab_gap = 4.0f;
@@ -41,14 +42,14 @@ inline Titlebar GetTitlebar(float render_width) {
     layout.theme_left = layout.minimize_left - action_gap - layout.action_size;
     layout.gear_left = layout.theme_left - action_gap - layout.action_size;
     layout.globe_left = layout.gear_left - action_gap - layout.action_size;
-    layout.feedback_right = layout.globe_left - (action_gap + 4.0f);
-    layout.feedback_left = (std::max)(126.0f, layout.feedback_right - 84.0f);
+    layout.feedback_right = layout.globe_left - action_gap;
+    layout.feedback_left = layout.feedback_right - layout.action_size;
     return layout;
 }
 inline int TitlebarButtonAt(float render_width, float x, float y) {
     const auto layout = GetTitlebar(render_width);
-    if (x >= layout.feedback_left && x < layout.feedback_right && y >= 12.0f && y < 36.0f) return 0;
     if (y < 8.0f || y >= 40.0f) return -1;
+    if (x >= layout.feedback_left && x < layout.feedback_right) return 0;
     const float actions[] = {layout.globe_left, layout.gear_left, layout.theme_left,
         layout.minimize_left, layout.close_left};
     for (int index = 0; index < 5; ++index) {

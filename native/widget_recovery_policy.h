@@ -9,14 +9,21 @@ namespace WatchmanWidgetRuntime {
 class RetrySchedule {
 public:
     bool Due(uint64_t now) const { return now >= next_; }
-    void Wake() { next_ = 0; failures_ = 0; }
+    void Wake() { next_ = 0; quick_until_ = 0; failures_ = 0; }
     void Complete(Result result, uint64_t now) {
         if (result.status != previous_.status) failures_ = 0;
+        // Explorer often has a taskbar HWND before the notification area
+        // has bounds. Keep the first few seconds responsive on the existing
+        // timer, then return to the ordinary bounded retry schedule.
+        const bool starting = result.status == Status::WaitingForShell || result.status == Status::WaitingForLayout;
+        if (!starting) quick_until_ = 0;
+        else if (!quick_until_) quick_until_ = now + 5000;
         uint64_t delay = 100;
         if (result.status == Status::Ready || result.status == Status::HiddenFullscreen) delay = 500;
         else if (result.status == Status::Disabled) delay = 2000;
         else if (result.status != Status::WaitingForFrame) {
             delay = (std::min)(uint64_t{2000}, uint64_t{100} << (std::min)(failures_, 5u));
+            if (now < quick_until_) delay = (std::min)(delay, uint64_t{200});
             failures_ = (std::min)(failures_ + 1, 5u);
         }
         previous_ = result;
@@ -25,7 +32,7 @@ public:
     uint64_t Next() const { return next_; }
 private:
     Result previous_{};
-    uint64_t next_ = 0;
+    uint64_t next_ = 0, quick_until_ = 0;
     unsigned failures_ = 0;
 };
 

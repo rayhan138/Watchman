@@ -1,7 +1,7 @@
 {
-  "version": "2.0.2",
+  "version": "2.0.3-rc.1",
   "bundle": {
-    "publisher": "Noman Dhoni",
+    "publisher": "Dhoni Labs",
     "resources": [
       "watchman-verify-release.exe",
       "Inter-License.txt",
@@ -15,7 +15,10 @@
         "type": "skip"
       },
       "nsis": {
-        "installerHooks": "native-hooks.nsh"
+        "installMode": "perMachine",
+        "installerHooks": "upgrade.nsh",
+        "installerIcon": "watchman_shell.ico",
+        "template": "upgrade.nsi"
       }
     }
   }

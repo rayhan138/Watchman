@@ -1,99 +1,141 @@
 #include "gpu_monitor.h"
 #include "startup_diagnostics.h"
 #include <windows.h>
+#include <winternl.h>
 #include <dxgi.h>
+#include <dxcore.h>
+#include <d3dkmthk.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <objbase.h>
-#include <algorithm>
+#include <wrl/client.h>
 #include <chrono>
-#include <cmath>
-#include <cwchar>
-#include <cwctype>
-#include <map>
-#include <utility>
 
 namespace {
-constexpr wchar_t kGpuCounterWildcard[] = L"\\GPU Engine(*)\\Utilization Percentage";
-constexpr ULONGLONG kGpuCounterRefreshIntervalMs = 8000;
-constexpr PDH_STATUS kPdhMoreData = static_cast<PDH_STATUS>(0x800007D2u);
+using Microsoft::WRL::ComPtr;
+using WatchmanGpu::Device;
 
-static std::vector<std::wstring> ExpandGpuCounterPaths() {
-    DWORD required_chars = 0;
-    const PDH_STATUS first_status = PdhExpandWildCardPathW(
-        nullptr, kGpuCounterWildcard, nullptr, &required_chars, 0
-    );
-    if (first_status != kPdhMoreData || required_chars == 0) {
+struct Adapter {
+    D3DKMT_HANDLE handle = 0;
+    explicit Adapter(LUID luid) {
+        D3DKMT_OPENADAPTERFROMLUID open{};
+        open.AdapterLuid = luid;
+        if (D3DKMTOpenAdapterFromLuid(&open) >= 0) handle = open.hAdapter;
+    }
+    Adapter(const Adapter&) = delete;
+    Adapter& operator=(const Adapter&) = delete;
+    ~Adapter() {
+        if (handle) {
+            D3DKMT_CLOSEADAPTER close{};
+            close.hAdapter = handle;
+            D3DKMTCloseAdapter(&close);
+        }
+    }
+    template<class T> bool Query(KMTQUERYADAPTERINFOTYPE type, T& data) const {
+        D3DKMT_QUERYADAPTERINFO query{};
+        query.hAdapter = handle;
+        query.Type = type;
+        query.pPrivateDriverData = &data;
+        query.PrivateDriverDataSize = sizeof(data);
+        return handle && D3DKMTQueryAdapterInfo(&query) >= 0;
+    }
+
+    std::wstring Identity(const DXGI_ADAPTER_DESC1& desc, UINT physical) const {
+        wchar_t key[1024]{};
+        UINT length = ARRAYSIZE(key);
+        D3DKMT_QUERY_PHYSICAL_ADAPTER_PNP_KEY pnp{};
+        pnp.PhysicalAdapterIndex = physical;
+        pnp.PnPKeyType = D3DKMT_PNP_KEY_HARDWARE;
+        pnp.pDest = key;
+        pnp.pCchDest = &length;
+        if (Query(KMTQAITYPE_PHYSICALADAPTERPNPKEY, pnp) && key[0] && !key[ARRAYSIZE(key)-1])
+            return key;
+
+        // Drivers without a PnP key may expose a stable PCI slot. Never save a
+        // DXGI ordinal or an LUID, both of which may change across reboots.
+        auto id = std::to_wstring(desc.VendorId) + L"/" + std::to_wstring(desc.DeviceId) +
+            L"/" + std::to_wstring(desc.SubSysId) + L"/" + std::to_wstring(physical);
+        D3DKMT_ADAPTERADDRESS address{};
+        if (Query(KMTQAITYPE_ADAPTERADDRESS, address))
+            id += L"/" + std::to_wstring(address.BusNumber) + L"/" + std::to_wstring(address.DeviceNumber) +
+                  L"/" + std::to_wstring(address.FunctionNumber);
+        return id;
+    }
+};
+
+// Optional on older Windows releases. Never classify by brand or VRAM size.
+struct AdapterTypes {
+    HMODULE module = LoadLibraryExW(L"dxcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    ComPtr<IDXCoreAdapterFactory> factory;
+    AdapterTypes() {
+        using Create = HRESULT (WINAPI*)(REFIID, void**);
+        if (module) {
+            auto create = reinterpret_cast<Create>(GetProcAddress(module, "DXCoreCreateAdapterFactory"));
+            if (create) create(IID_PPV_ARGS(&factory));
+        }
+    }
+    ~AdapterTypes() {
+        factory.Reset();
+        if (module) FreeLibrary(module);
+    }
+    std::wstring Get(LUID luid, const D3DKMT_ADAPTERTYPE& type) const {
+        if (type.HybridIntegrated) return L"Integrated";
+        if (type.HybridDiscrete) return L"Dedicated";
+        ComPtr<IDXCoreAdapter> adapter;
+        bool integrated = false;
+        if (factory && SUCCEEDED(factory->GetAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) &&
+            SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::IsIntegrated, &integrated)))
+            return integrated ? L"Integrated" : L"Dedicated";
         return {};
     }
+};
 
-    std::vector<wchar_t> buffer(required_chars);
-    DWORD buffer_chars = required_chars;
-    if (PdhExpandWildCardPathW(nullptr, kGpuCounterWildcard, buffer.data(), &buffer_chars, 0) != ERROR_SUCCESS) {
-        return {};
-    }
-
-    std::vector<std::wstring> paths;
-    for (const wchar_t* current = buffer.data(); current != nullptr && *current != L'\0';) {
-        std::wstring path(current);
-        if (path.find(L"_Total") == std::wstring::npos) {
-            paths.push_back(std::move(path));
-        }
-        current += wcslen(current) + 1;
-    }
-    return paths;
-}
-
-static std::wstring ExtractGpuInstanceName(const std::wstring& counter_path) {
-    const size_t start_marker = counter_path.find(L'(');
-    const size_t start = start_marker == std::wstring::npos ? 0 : start_marker + 1;
-    const size_t end = counter_path.find(L')', start);
-    return counter_path.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
-}
-
-static std::wstring ExtractGpuKey(const std::wstring& counter_path) {
-    const std::wstring instance = ExtractGpuInstanceName(counter_path);
-    const size_t marker = instance.find(L"_phys_");
-    if (marker != std::wstring::npos) {
-        size_t end = marker + 6;
-        while (end < instance.size() && std::iswdigit(instance[end])) {
-            ++end;
-        }
-        if (end > marker + 6) {
-            return L"phys_" + instance.substr(marker + 6, end - (marker + 6));
+void Discover(ComPtr<IDXGIFactory1>& factory, std::vector<Device>& devices) {
+    ComPtr<IDXGIFactory1> next;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&next)))) return;
+    AdapterTypes types;
+    std::vector<Device> found;
+    for (UINT i = 0; i < 32; ++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (next->EnumAdapters1(i, &adapter) != S_OK) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc)) ||
+            (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE))) continue;
+        const auto luid = desc.AdapterLuid;
+        Adapter handle(luid);
+        D3DKMT_ADAPTERTYPE type{};
+        if (handle.Query(KMTQAITYPE_ADAPTERTYPE, type) &&
+            (type.SoftwareDevice || type.IndirectDisplayDevice || !type.RenderSupported)) continue;
+        const auto kind = types.Get(luid, type);
+        D3DKMT_PHYSICAL_ADAPTER_COUNT physical{};
+        const UINT count = handle.Query(KMTQAITYPE_PHYSICALADAPTERCOUNT, physical) ?
+            std::clamp<UINT>(physical.Count, 1, 16) : 1;
+        for (UINT j = 0; j < count; ++j) {
+            Device d;
+            d.key = {(uint64_t(uint32_t(luid.HighPart)) << 32) | luid.LowPart, j};
+            d.name = desc.Description;
+            d.type = kind;
+            d.id = handle.Identity(desc, j);
+            found.push_back(std::move(d));
         }
     }
-    return instance;
+    WatchmanGpu::DistinguishModels(found);
+    devices = std::move(found);
+    factory = std::move(next);
 }
 
-static std::wstring PrettifyGpuEngineName(const std::wstring& raw_name) {
-    std::wstring pretty;
-    pretty.reserve(raw_name.size() + 4);
-    bool previous_lowercase = false;
-    for (wchar_t character : raw_name) {
-        if (character == L'_') {
-            character = L' ';
-        }
-        if (previous_lowercase && std::iswupper(character)) {
-            pretty.push_back(L' ');
-        }
-        pretty.push_back(character);
-        previous_lowercase = std::iswlower(character) != 0;
+void ReadTemperatures(std::vector<Device>& devices) {
+    for (auto& d : devices) {
+        d.temperature = {};
+        Adapter adapter({static_cast<DWORD>(d.key.luid), static_cast<LONG>(d.key.luid >> 32)});
+        D3DKMT_ADAPTER_PERFDATA data{};
+        data.PhysicalAdapterIndex = d.key.physical;
+        if (!adapter.Query(KMTQAITYPE_ADAPTERPERFDATA, data)) continue;
+        const double celsius = data.Temperature / 10.0;
+        if (WatchmanSensors::ValidCelsius(celsius))
+            d.temperature = {true, celsius, GetTickCount64(), L"GPU temperature", d.DisplayName(), L"Windows GPU driver"};
     }
-    while (!pretty.empty() && pretty.back() == L' ') {
-        pretty.pop_back();
-    }
-    return pretty.empty() ? L"Active engine" : pretty;
 }
-
-static std::wstring ExtractGpuEngineName(const std::wstring& counter_path) {
-    const std::wstring instance = ExtractGpuInstanceName(counter_path);
-    const size_t marker = instance.find(L"_engtype_");
-    return marker == std::wstring::npos
-        ? L"Active engine"
-        : PrettifyGpuEngineName(instance.substr(marker + 9));
-}
-
 } // namespace
 
 GpuMonitor::GpuMonitor(InitializationHook before_initialize)
@@ -112,41 +154,9 @@ GpuMetrics GpuMonitor::GetSnapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto result = snapshot_;
     const auto now = GetTickCount64();
-    if (!sampled_at_ms_ || now < sampled_at_ms_ || now - sampled_at_ms_ > 5000) {
-        result.available = false;
-        result.active_engine = L"Unavailable";
-    }
+    if (!sampled_at_ms_ || now < sampled_at_ms_ || now - sampled_at_ms_ > 5000)
+        for (auto& d : result.devices) WatchmanGpu::Usage{}.Apply(d);
     return result;
-}
-
-void GpuMonitor::CloseQuery() {
-    if (pdh_query_) PdhCloseQuery(static_cast<HQUERY>(pdh_query_));
-    pdh_query_ = nullptr;
-    pdh_gpu_counters_.clear();
-    pdh_gpu_initialized_ = pdh_gpu_primed_ = false;
-}
-
-void GpuMonitor::InitializeLabel() {
-    // Get GPU Name/Label from DXGI
-    IDXGIFactory* pFactory = nullptr;
-    if (SUCCEEDED(CreateDXGIFactory(__uuidof(IDXGIFactory), (void**)&pFactory))) {
-        IDXGIAdapter* pAdapter = nullptr;
-        if (SUCCEEDED(pFactory->EnumAdapters(0, &pAdapter))) {
-            DXGI_ADAPTER_DESC desc;
-            if (SUCCEEDED(pAdapter->GetDesc(&desc))) {
-                gpu_.label = desc.Description;
-                gpu_.available = true;
-            }
-            pAdapter->Release();
-        }
-        pFactory->Release();
-    }
-
-    if (!gpu_.available) {
-        gpu_.label = L"N/A";
-        gpu_.available = false;
-    }
-
 }
 
 void GpuMonitor::Run() noexcept {
@@ -155,157 +165,72 @@ void GpuMonitor::Run() noexcept {
     try {
         WatchmanStartupDiagnostics::Record("gpu-counters", "starting");
         if (before_initialize_) before_initialize_(stopping_);
-        if (!stopping_) InitializeLabel();
+        ComPtr<IDXGIFactory1> factory;
+        WatchmanGpu::Automatic automatic;
+        GpuMetrics gpu;
+        uint64_t scan_at = 0;
         while (!stopping_) {
-            UpdateGpu();
+            const auto now = GetTickCount64();
+            if (now >= scan_at) {
+                if (!factory || !factory->IsCurrent() || gpu.devices.empty()) Discover(factory, gpu.devices);
+                ReadTemperatures(gpu.devices);
+                scan_at = now + 3000;
+            }
+            WatchmanGpu::Usage usage;
+            SampleUsage(usage, now);
+            for (auto& d : gpu.devices) usage.Apply(d);
+            gpu.automatic = automatic.Update(gpu.devices, now);
             std::unique_lock<std::mutex> lock(mutex_);
-            snapshot_ = gpu_;
+            snapshot_ = gpu;
             sampled_at_ms_ = GetTickCount64();
             if (wake_.wait_for(lock, std::chrono::seconds(1), [this] { return stopping_.load(); })) break;
         }
     } catch (...) {
-        // Optional hardware discovery failure must not stop network accounting.
-        std::lock_guard<std::mutex> lock(mutex_);
-        snapshot_.available = false;
-        sampled_at_ms_ = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot_ = {};
+            sampled_at_ms_ = 0;
+        }
         WatchmanStartupDiagnostics::Record("gpu-counters", "unavailable");
     }
-    CloseQuery(); // Release native query on its owner before COM uninitializes.
-}
-
-void GpuMonitor::UpdateGpu() {
-    gpu_.available = false;
-    const auto now = GetTickCount64();
-    if (!pdh_gpu_initialized_ && (last_retry_ms_ == 0 || now - last_retry_ms_ >= 30000)) InitGpuPdh();
-
-    if (!pdh_gpu_initialized_ || !pdh_query_ || pdh_gpu_counters_.empty()) {
-        gpu_.percent_used = 0.0f;
-        gpu_.active_engine = L"Unavailable";
-        return;
-    }
-
-    RefreshGpuPdhCounters();
-    if (!pdh_gpu_initialized_ || !pdh_query_ || pdh_gpu_counters_.empty()) {
-        gpu_.percent_used = 0.0f;
-        gpu_.active_engine = L"Unavailable";
-        return;
-    }
-
-    const HQUERY query = static_cast<HQUERY>(pdh_query_);
-    if (PdhCollectQueryData(query) != ERROR_SUCCESS) {
-        gpu_.percent_used = 0.0f;
-        gpu_.active_engine = L"Unavailable";
-        CloseQuery();
-        last_retry_ms_ = now;
-        return;
-    }
-
-    // PDH needs a first sample before formatted utilization values are valid.
-    if (!pdh_gpu_primed_) {
-        pdh_gpu_primed_ = true;
-        gpu_.percent_used = 0.0f;
-        gpu_.active_engine = L"Starting...";
-        return;
-    }
-
-    bool valid_sample = false;
-    std::map<std::pair<std::wstring, std::wstring>, double> per_gpu_engine;
-    for (const GpuPdhCounter& entry : pdh_gpu_counters_) {
-        DWORD counter_type = 0;
-        PDH_FMT_COUNTERVALUE value{};
-        if (PdhGetFormattedCounterValue(
-                static_cast<HCOUNTER>(entry.handle), PDH_FMT_DOUBLE, &counter_type, &value
-            ) != ERROR_SUCCESS || (value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA) ||
-            !std::isfinite(value.doubleValue) || value.doubleValue < 0.0) {
-            continue;
-        }
-
-        valid_sample = true; // A measured idle zero is valid, unlike a missing counter.
-        per_gpu_engine[{ExtractGpuKey(entry.path), ExtractGpuEngineName(entry.path)}] += value.doubleValue;
-    }
-
-    std::map<std::wstring, double> per_gpu_overall;
-    std::wstring busiest_engine = L"Idle";
-    double busiest_value = 0.0;
-    for (const auto& [key, engine_total] : per_gpu_engine) {
-        const double clamped_total = std::min(engine_total, 100.0);
-        double& gpu_total = per_gpu_overall[key.first];
-        gpu_total = std::max(gpu_total, clamped_total);
-        if (clamped_total > busiest_value) {
-            busiest_value = clamped_total;
-            busiest_engine = key.second;
-        }
-    }
-
-    double overall = 0.0;
-    for (const auto& [gpu_key, gpu_total] : per_gpu_overall) {
-        overall = std::max(overall, gpu_total);
-    }
-
-    gpu_.percent_used = static_cast<float>(std::round(std::clamp(overall, 0.0, 100.0) * 10.0) / 10.0);
-    gpu_.available = valid_sample;
-    gpu_.active_engine = !valid_sample ? L"Unavailable" : overall > 0.0 ? busiest_engine : L"Idle";
-}
-
-void GpuMonitor::InitGpuPdh() {
     CloseQuery();
-    last_retry_ms_ = GetTickCount64();
+}
 
-    const std::vector<std::wstring> paths = ExpandGpuCounterPaths();
-    if (paths.empty()) {
-        return;
-    }
+void GpuMonitor::CloseQuery() {
+    if (query_) PdhCloseQuery(static_cast<HQUERY>(query_));
+    query_ = counter_ = nullptr;
+    primed_ = false;
+}
 
-    HQUERY query = nullptr;
-    if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS || !query) {
-        return;
-    }
-
-    for (const std::wstring& path : paths) {
-        HCOUNTER counter = nullptr;
-        if (PdhAddEnglishCounterW(query, path.c_str(), 0, &counter) == ERROR_SUCCESS && counter) {
-            pdh_gpu_counters_.push_back({ counter, path });
+void GpuMonitor::SampleUsage(WatchmanGpu::Usage& usage, uint64_t now) {
+    // A wildcard query lets PDH track processes coming and going without
+    // throwing away every other engine's baseline whenever one process exits.
+    if (!query_) {
+        if (now < retry_at_) return;
+        retry_at_ = now + 30000;
+        if (PdhOpenQueryW(nullptr, 0, &query_) != ERROR_SUCCESS ||
+            PdhAddEnglishCounterW(query_, L"\\GPU Engine(*)\\Utilization Percentage", 0, &counter_) != ERROR_SUCCESS) {
+            CloseQuery();
+            return;
         }
     }
-
-    if (pdh_gpu_counters_.empty()) {
-        PdhCloseQuery(query);
+    if (PdhCollectQueryData(query_) != ERROR_SUCCESS) {
+        CloseQuery();
+        retry_at_ = now + 5000;
         return;
     }
-
-    pdh_query_ = query;
-    pdh_gpu_initialized_ = true;
-    pdh_gpu_primed_ = false;
-    last_gpu_counter_refresh_ms_ = GetTickCount64();
-    gpu_.active_engine = L"Starting...";
-}
-
-void GpuMonitor::RefreshGpuPdhCounters() {
-    if (!pdh_gpu_initialized_) {
-        return;
-    }
-
-    const ULONGLONG now = GetTickCount64();
-    if (now - last_gpu_counter_refresh_ms_ < kGpuCounterRefreshIntervalMs) {
-        return;
-    }
-    last_gpu_counter_refresh_ms_ = now;
-
-    std::vector<std::wstring> refreshed_paths = ExpandGpuCounterPaths();
-    if (refreshed_paths.empty()) {
-        return;
-    }
-    std::sort(refreshed_paths.begin(), refreshed_paths.end());
-
-    std::vector<std::wstring> current_paths;
-    current_paths.reserve(pdh_gpu_counters_.size());
-    for (const GpuPdhCounter& entry : pdh_gpu_counters_) {
-        current_paths.push_back(entry.path);
-    }
-    std::sort(current_paths.begin(), current_paths.end());
-
-    if (refreshed_paths != current_paths) {
-        InitGpuPdh();
+    if (!primed_) { primed_ = true; return; }
+    DWORD bytes = 0, count = 0;
+    if (PdhGetFormattedCounterArrayW(counter_, PDH_FMT_DOUBLE, &bytes, &count, nullptr) != PDH_MORE_DATA ||
+        bytes == 0 || bytes > 16 * 1024 * 1024) return;
+    constexpr size_t item_size = sizeof(PDH_FMT_COUNTERVALUE_ITEM_W);
+    std::vector<PDH_FMT_COUNTERVALUE_ITEM_W> items((bytes + item_size - 1) / item_size);
+    if (PdhGetFormattedCounterArrayW(counter_, PDH_FMT_DOUBLE, &bytes, &count, items.data()) != ERROR_SUCCESS ||
+        count > items.size()) return;
+    for (DWORD i = 0; i < count; ++i) {
+        const auto& value = items[i].FmtValue;
+        if (!items[i].szName || (value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA))
+            continue;
+        if (auto engine = WatchmanGpu::ParseEngine(items[i].szName)) usage.Add(*engine, value.doubleValue);
     }
 }
-

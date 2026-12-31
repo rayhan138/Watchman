@@ -94,11 +94,11 @@ void SettingsHeaderCases(IDWriteFactory* factory, IDWriteFontCollection* fonts,
     }
     version->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     const float title_width = NaturalWidth(factory, title.Get(), L"SETTINGS");
-    for (const wchar_t* label : {L"Version 2.0.0", L"Version 2.0.1", L"Version 2.0.2", L"Version 12.34.56.7",
-                               L"Version 65535.65535.65535.65535", L"Version unavailable"}) {
+    for (const wchar_t* label : {L"Version 2.0.0", L"Version 2.0.1", L"Version 12.34.56.7",
+                               L"Version 65535.65535.65535.65535", L"Version unavailable", L"TEST Version 2.0.1"}) {
         const float version_width = NaturalWidth(factory, version.Get(), label);
-        for (float modal_width : {360.0f, 380.0f, 400.0f, 420.0f, 440.0f, 480.0f, 500.0f}) {
-            const auto replay = WatchmanWelcome::ReplayButton(0, 0, modal_width);
+        for (float modal_width : {360.0f, 380.0f, 400.0f, 420.0f, 440.0f, 460.0f, 480.0f, 500.0f, 560.0f}) {
+            const auto replay = SettingsHeaderLayout::GetActions(0, 0, modal_width).quick_tour;
             const auto header = SettingsHeaderLayout::Get(0, 0, replay.left, title_width, version_width);
             SingleLine(factory, title.Get(), L"SETTINGS", header.title.right - header.title.left,
                 header.title.bottom - header.title.top);
@@ -108,7 +108,7 @@ void SettingsHeaderCases(IDWriteFactory* factory, IDWriteFontCollection* fonts,
             fitted->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             SingleLine(factory, fitted.Get(), label, header.version_text.right - header.version_text.left,
                 header.version_text.bottom - header.version_text.top);
-            if (std::wcscmp(label, L"Version 2.0.2") == 0 && modal_width >= 440) {
+            if (std::wcscmp(label, L"Version 2.0.0") == 0 && modal_width >= 480) {
                 Check(!header.stacked && header.version_font_scale == 1,
                     "Normal release versions need a prominent full-size badge beside Quick tour");
             }
@@ -172,40 +172,39 @@ void WelcomeCases(IDWriteFactory* factory, IDWriteFontCollection* fonts, const w
     using namespace WatchmanWelcome;
     std::array<ComPtr<IDWriteTextFormat>, text_count> formats = {
         Format(factory, fonts, family, title_font_size, DWRITE_FONT_WEIGHT_BOLD),
-        Format(factory, fonts, family, 14, DWRITE_FONT_WEIGHT_NORMAL),
-        Format(factory, fonts, family, 13, DWRITE_FONT_WEIGHT_BOLD),
-        Format(factory, fonts, family, 14, DWRITE_FONT_WEIGHT_NORMAL),
-        Format(factory, fonts, family, UIStyle::TEXT_SMALL)
+        Format(factory, fonts, family, description_size, DWRITE_FONT_WEIGHT_MEDIUM)
     };
-    const auto button = Format(factory, fonts, family, button_font_size);
+    const auto button = Format(factory, fonts, family, button_font_size, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     Check(SUCCEEDED(SettingsText::ConfigureThemeChoice(button.Get())), "Cannot configure welcome buttons");
     button->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     const auto counter = Format(factory, fonts, family, UIStyle::TEXT_SMALL);
     Check(SUCCEEDED(SettingsText::ConfigureThemeChoice(counter.Get())), "Cannot configure welcome counter");
     struct Size { float width, height; };
     for (const auto size : {Size{320, 400}, {400, 460}, {400, 550}, {460, 650}, {560, 820}, {720, 728}}) {
-        const auto layout = GetLayout(size.width, size.height);
+        const auto layout = GetLayout(size.width, size.height, page_count - 1);
         for (int page = 0; page < page_count; ++page) {
             std::array<float, text_count> heights{};
             for (int index = 0; index < text_count; ++index) {
                 SettingsText::Paragraph paragraph;
                 const auto text = pages[page].text[static_cast<size_t>(index)];
                 Check(SUCCEEDED(SettingsText::CreateParagraph(factory, formats[static_cast<size_t>(index)].Get(),
-                    text, TextWidth(layout, index), paragraph)), "Cannot lay out welcome copy");
-                FullParagraph(paragraph, text, TextWidth(layout, index), false);
+                    text, Width(layout.body), paragraph, {pages[page].emphasis[0], pages[page].emphasis[1]},
+                    index == Description ? description_line_height : 0.f)), "Cannot lay out welcome copy");
+                FullParagraph(paragraph, text, Width(layout.body), false);
                 heights[static_cast<size_t>(index)] = paragraph.height;
             }
             const auto content = GetContent(layout, heights, 100000);
-            Check(content.text[Footnote].bottom <= layout.body.bottom + 0.05f,
-                "The complete welcome, including the floating right-click and administrator instructions, must remain reachable");
+            Check(content.text[Description].bottom <= layout.body.bottom + 0.05f,
+                "All tour copy must remain reachable above the navigation bar");
             if (size.width >= UIStyle::MIN_WINDOW_WIDTH && size.height >= UIStyle::MIN_WINDOW_HEIGHT) {
                 Check(content.scroll_max == 0, "The simple welcome must fit without scrolling at normal supported window sizes");
             }
         }
-        for (const auto* label : {L"Next", L"Get started"}) SingleLine(factory, button.Get(), label, Width(layout.next), Height(layout.next));
+        SingleLine(factory, button.Get(), L"Next", Width(GetLayout(size.width, size.height).next) - 20, Height(layout.next));
+        SingleLine(factory, button.Get(), L"Open dashboard", Width(layout.next) - 20, Height(layout.next));
         SingleLine(factory, button.Get(), L"Back", Width(layout.back), Height(layout.back));
-        SingleLine(factory, button.Get(), L"Skip", Width(layout.skip), Height(layout.skip));
-        SingleLine(factory, counter.Get(), L"Quick start  /  3 of 3", Width(layout.step), Height(layout.step));
+        SingleLine(factory, button.Get(), L"Skip tour", Width(layout.skip), Height(layout.skip));
+        SingleLine(factory, counter.Get(), L"4 of 4", Width(layout.step), Height(layout.step));
     }
     std::wcout << L"Measured all welcome screens, navigation and compact-window scrolling: " << family << L'\n';
 }

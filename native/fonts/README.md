@@ -8,7 +8,7 @@ installation, a fonts folder next to the executable, or a writable font cache.
 | --- | --- | --- |
 | Main UI | Inter | 400, 500, 600, 700, 800 |
 | Large values | Nunito Sans | 800 (static ExtraBold) |
-| Monospace/taskbar | JetBrains Mono | 400, 500, 600, 700 |
+| Monospace/taskbar | JetBrains Mono | 300, 400, 500, 600, 700 |
 
 `bundled_fonts.cpp` provides a resource-backed DirectWrite file loader and an
 explicit font collection for both the main renderer and taskbar compositor.
@@ -71,3 +71,5 @@ collections, cleanup/recreation, invalid streams and GDI's exact embedded
 JetBrains Mono Bold bytes. Installed copies cannot satisfy these assertions.
 `SettingsTextLayoutTest` and `TaskbarWidgetLayoutTest` use the same production
 collection for their native DirectWrite measurements.
+
+Taskbar appearance work in progress: JetBrains Mono Light is from upstream JetBrainsMono (v2.304, Git blob 15f15a2a121f3544286a7ea5ba886c56552e99b5); licensed under the existing JetBrainsMono-OFL.txt.

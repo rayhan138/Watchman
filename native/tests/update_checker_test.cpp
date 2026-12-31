@@ -1,12 +1,14 @@
 // Real synchronous WinHTTP against an owned HTTP loopback server only. The
-// production binary has no endpoint override and always uses GitHub HTTPS.
+// production binary has no endpoint override and uses fixed HTTPS origins.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "update_checker.h"
+#include "license_offer.h"
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 using namespace WatchmanUpdates;
 namespace {
@@ -67,7 +69,80 @@ std::string Response(unsigned status, const std::string& body, const std::string
     return "HTTP/1.1 " + std::to_string(status) + " Test\r\nContent-Type: " + type + "\r\nContent-Length: " +
         std::to_string(body.size()) + "\r\nConnection: close\r\n" + extra + "\r\n" + body;
 }
+void TestOffers() {
+    using namespace WatchmanLicense;
+    std::string body = R"({"version":1,"currency":"USD","priceCents":749,"regularCents":1299,"message":"Winter offer","animation":"fade","palette":"ocean"})";
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+    {
+        Server server(Response(200, body));
+        Check(!FetchLoopbackOffer(server.port), "Activation builds require the current offer format");
+    }
+    body.replace(body.find(":1,"), 3, R"(:2,"checkoutEnabled":false,"spotlightTitle":"","spotlightText":"",)");
+#endif
+    {
+        Server server(Response(200, body));
+        auto offer = FetchLoopbackOffer(server.port);
+        server.Join();
+        Check(offer && offer->Price()==L"$7.49" && offer->regular==1299 && offer->message==L"Winter offer" &&
+            offer->palette==Palette::Ocean && offer->motion==Motion::Fade, "Fetch a valid custom offer");
+        Check(server.request.find("GET /watchman-offer.json HTTP/1.1")!=std::string::npos &&
+            server.request.find("Cookie:")==std::string::npos && server.request.find("Authorization:")==std::string::npos,
+            "Read only the offer without account details");
+    }
+    std::string staged = R"({"version":2,"currency":"USD","priceCents":499,"regularCents":999,"message":"Launch price","animation":"confetti","palette":"rose","spotlightTitle":"","spotlightText":""})";
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+    for (const auto& extra : {"", R"("checkoutEnabled":"true",)", R"("checkoutEnabled":1,)"}) {
+        auto invalid = staged;
+        invalid.insert(1,extra);
+        Server server(Response(200,invalid));
+        Check(!FetchLoopbackOffer(server.port),"Checkout requires an explicit boolean from the service");
+    }
+    {
+        auto enabled = staged;
+        enabled.insert(1,R"("checkoutEnabled":true,)");
+        Server server(Response(200,enabled));
+        auto offer = FetchLoopbackOffer(server.port);
+        Check(offer && offer->checkout_enabled && offer->cents==499, "Read the enabled checkout price");
+    }
+    staged.insert(1,R"("checkoutEnabled":false,)");
+#endif
+    {
+        Server server(Response(200,staged));
+        auto offer = FetchLoopbackOffer(server.port);
+        Check(offer && offer->Price()==L"$4.99" && offer->regular==999 && offer->motion==Motion::Confetti &&
+            offer->spotlight_title.empty() && !offer->checkout_enabled, "Launch card without checkout or spotlight");
+    }
+    for (const auto& item : std::vector<std::pair<std::string,Motion>>{
+            {"snow",Motion::Snow},{"lights",Motion::Lights},{"crescent",Motion::Crescent},{"none",Motion::None}}) {
+        auto changed = staged;
+        changed.replace(changed.find("confetti"),8,item.first);
+        changed.insert(changed.find(R"("spotlightTitle":"")")+18,"Blink Eye");
+        {
+            Server server(Response(200,changed));
+            Check(!FetchLoopbackOffer(server.port),"Reject a half-written spotlight");
+        }
+        changed.insert(changed.rfind('"'),"Take a screen break");
+        Server server(Response(200,changed));
+        auto offer = FetchLoopbackOffer(server.port);
+        Check(offer && offer->motion==item.second && offer->spotlight_title==L"Blink Eye" &&
+            offer->spotlight_text==L"Take a screen break","Seasonal design with a complete spotlight");
+    }
+    for (const auto& response : {Response(302,body,"application/json","Location: http://127.0.0.1:1/blocked\r\n"),
+            Response(404,body), Response(200,body,"text/html"), Response(200,"{}"), Response(200,std::string(4097,' ')+body)}) {
+        Server server(response);
+        Check(!FetchLoopbackOffer(server.port),"Reject redirects, errors, missing fields and oversized responses");
+    }
+    for (const auto& bad : std::vector<std::pair<std::string,std::string>>{
+            {"749","-5"},{"749","1.2"},{"749","0"},{"1299","240"},{"USD","GBP"},
+            {"Winter offer","This message can never fit in the offer header"},{"fade","script"},{"ocean","unknown"}}) {
+        auto changed = body;
+        changed.replace(changed.find(bad.first), bad.first.size(), bad.second);
+        Server server(Response(200,changed));
+        Check(!FetchLoopbackOffer(server.port),"Reject invalid price, label, currency or presentation");
+    }
+}
 void Test() {
+    TestOffers();
     const std::string feed = "{\"tag_name\":\"v2.0.2\",\"html_url\":\"https://github.com/rayhan138/Watchman/releases/tag/v2.0.2\",\"draft\":false,\"prerelease\":false}";
     std::atomic<bool> stopping{false};
     {

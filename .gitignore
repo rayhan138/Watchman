@@ -72,3 +72,7 @@ brand/
 /src-tauri/watchman-verify-release.exe
 /src-tauri/*-OFL.txt
 /src-tauri/Inter-License.txt
+
+# Tauri candidate packaging inputs generated from native sources
+/src-tauri/upgrade.nsi
+/src-tauri/watchman_shell.ico

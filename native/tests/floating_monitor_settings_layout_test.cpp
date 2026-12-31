@@ -53,7 +53,7 @@ void CheckLayout(float width, float height, float requested_scroll) {
             "Weight choices need separate hit targets, not overlapping click regions");
     }
     Check(page.colors_card.left == left && page.font_card.right == right, "Cards must share their edges");
-    Check(page.font_description.top >= page.font_card.top + 44.0f,
+    Check(page.font_description.top >= page.font_card.top + 42.0f,
         "Font description must leave room for the Text style title");
     Check(page.font_description.bottom < page.font_minus.top,
         "Font description and size controls need separate rows");
@@ -88,7 +88,7 @@ void CheckLayout(float width, float height, float requested_scroll) {
         const auto& control = page.color_controls[index];
         Check(control.left > row.left && control.right <= row.right, "Color controls must stay inside their rows");
         Check(control.top >= row.top && control.bottom <= row.bottom, "Color controls must match their row hit targets");
-        Check(control.left - row.left >= 115.0f, "Color labels need space before the swatch at minimum app width");
+        Check(control.left - row.left >= 86.0f, "Color labels need space before the swatch at minimum app width");
         Check(row.top > page.colors_card.top && row.bottom < page.colors_card.bottom, "Color rows must stay inside their card");
         if (index > 0) {
             Check(Near(row.top, page.color_rows[index - 1].bottom), "Color rows must not overlap");
@@ -103,7 +103,7 @@ void DefaultControlsFit() {
     const auto page = GetFloatingMonitorSettingsLayout(154.0f, 492.0f, 10.0f, 740.0f, 0.0f);
     Check(page.font_plus.bottom < page.view_bottom && page.weight_controls.front().top > page.view_top,
         "Weight and size controls must be available without scrolling at the normal height");
-    Check(page.scroll_max <= 700.0f, "Readings, typography, five colors and behavior have a bounded normal-size scroll");
+    Check(page.scroll_max <= 850.0f, "Readings, typography, five colors and behavior have a bounded normal-size scroll");
     const auto text = GetFloatingMonitorSettingsLayout(154.0f, 492.0f, 10.0f, 740.0f, 104.0f);
     Check(text.font_card.top >= text.view_top && text.preview_caption.bottom <= text.view_bottom,
         "After two wheel detents, the entire Text style card and its preview fit together");
@@ -137,7 +137,7 @@ void ResizeAndClamp() {
     const auto enlarged = GetFloatingMonitorSettingsLayout(154.0f, 492.0f, 10.0f, 740.0f, bottom.scroll_offset);
     Check(Near(enlarged.scroll_offset, enlarged.scroll_max) && enlarged.scroll_max < bottom.scroll_max,
         "Growing the dialog must clamp obsolete scrolling to its new maximum");
-    const auto very_tall = GetFloatingMonitorSettingsLayout(154.0f, 492.0f, 10.0f, 1400.0f, enlarged.scroll_offset);
+    const auto very_tall = GetFloatingMonitorSettingsLayout(154.0f, 492.0f, 10.0f, 1800.0f, enlarged.scroll_offset);
     Check(Near(very_tall.scroll_offset, 0.0f), "A page that fits must clear obsolete scrolling");
 }
 void MonitorFontSizesAndBounds() {

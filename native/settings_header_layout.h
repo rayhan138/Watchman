@@ -6,13 +6,26 @@
 namespace SettingsHeaderLayout {
 
 inline constexpr float height = 62.0f;
-inline constexpr float version_font_size = 17.0f;
+inline constexpr float version_font_size = 12.0f;
 inline constexpr float horizontal_padding = 12.0f;
 inline constexpr float gap = 12.0f;
+inline constexpr float back_left = 16.0f;
+inline constexpr float back_width = 68.0f;
+inline constexpr float title_left = back_left + back_width + gap;
 
 struct Rect {
     float left = 0, top = 0, right = 0, bottom = 0;
 };
+
+struct Actions {
+    Rect back, quick_tour;
+};
+
+inline Actions GetActions(float left, float top, float width) {
+    const float right = left + width;
+    return {{left + back_left, top + 16, left + back_left + back_width, top + 48},
+            {right - 106, top + 16, right - 20, top + 48}};
+}
 
 struct Layout {
     Rect title, version, version_text;
@@ -20,13 +33,13 @@ struct Layout {
     bool stacked = false;
 };
 
-// actions_left is the existing Quick tour button's left edge. Do not move its
-// draw/hit target or the close button when making room for the version badge.
+// actions_left is the Quick tour button's left edge. Keep the version badge
+// inside the space before both header actions.
 // Both widths are actual DirectWrite measurements with the embedded fonts.
 inline Layout Get(float modal_left, float modal_top, float actions_left,
                   float title_text_width, float version_text_width) {
     Layout result;
-    const float left = modal_left + 22.0f;
+    const float left = modal_left + title_left;
     const float right = actions_left - gap;
     const float wanted_width = (std::max)(132.0f,
         std::ceil((std::max)(0.0f, version_text_width)) + 2 * horizontal_padding);

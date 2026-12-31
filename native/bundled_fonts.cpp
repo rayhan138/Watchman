@@ -163,24 +163,22 @@ HRESULT Collection::CreateTextFormat(const wchar_t* family, DWRITE_FONT_WEIGHT w
 
 GdiRegistration::~GdiRegistration() { Reset(); }
 void GdiRegistration::Reset() {
-    for (auto& handle : handles_) {
-        if (handle) RemoveFontMemResourceEx(handle);
-        handle = nullptr;
-    }
+    if (taskbar_font_) RemoveFontMemResourceEx(taskbar_font_);
+    taskbar_font_ = nullptr;
 }
+
 HRESULT GdiRegistration::Initialize(HMODULE module) {
     Reset();
-    if (!module) module = GetModuleHandleW(nullptr);
-    for (size_t index = 0; index < resource_ids.size(); ++index) {
-        const void* bytes = nullptr;
-        DWORD size = 0;
-        HRESULT hr = ReadResource(module, resource_ids[index], &bytes, &size);
-        if (SUCCEEDED(hr)) {
-            DWORD count = 0;
-            handles_[index] = AddFontMemResourceEx(const_cast<void*>(bytes), size, nullptr, &count);
-            if (!handles_[index] || count == 0) hr = E_FAIL;
-        }
-        if (FAILED(hr)) { Reset(); return hr; }
+    const void* bytes = nullptr;
+    DWORD size = 0;
+    const HRESULT hr = ReadResource(module ? module : GetModuleHandleW(nullptr),
+                                    IDR_FONT_JETBRAINS_BOLD, &bytes, &size);
+    if (FAILED(hr)) return hr;
+    DWORD count = 0;
+    taskbar_font_ = AddFontMemResourceEx(const_cast<void*>(bytes), size, nullptr, &count);
+    if (!taskbar_font_ || count == 0) {
+        Reset();
+        return E_FAIL;
     }
     return S_OK;
 }

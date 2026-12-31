@@ -4,11 +4,17 @@
 #include <dbt.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include "app_traffic_presentation.h"
 #include <sddl.h>
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <future>
+#include <thread>
 #include <iterator>
+#include <memory>
+#include <type_traits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,7 +25,6 @@
 #include "app_tracker.h"
 #include "ping_tester.h"
 #include "storage.h"
-#include "legacy_migration.h"
 #include "ui_style.h"
 #include "speed_tester.h"
 #include "taskbar_embed.h"
@@ -29,6 +34,9 @@
 #include "window_lifecycle.h"
 #include "startup_diagnostics.h"
 #include "startup_registration.h"
+#ifdef WATCHMAN_INSTALLED_TEST
+#include "legacy_migration.h"
+#endif
 #include "tray_registration.h"
 #include "update_checker.h"
 #include "update_notification.h"
@@ -81,6 +89,7 @@ constexpr UINT WM_WATCHMAN_TRAY = WM_APP + 12;
 constexpr UINT WM_WATCHMAN_ACTIVATE = WM_APP + 13;
 constexpr UINT WM_WATCHMAN_RECOVER_WIDGET = WM_APP + 15;
 constexpr UINT WM_WATCHMAN_DISPLAY_RECOVERY = WM_APP + 16;
+constexpr UINT WM_WATCHMAN_PAINT_WIDGET = WM_APP + 17;
 static_assert(WM_WATCHMAN_DISPLAY_RECOVERY != WatchmanWindowLifecycle::ExitMessage &&
     WM_WATCHMAN_DISPLAY_RECOVERY != WM_WATCHMAN_RECOVER_WIDGET, "Recovery messages must remain distinct");
 static_assert(WM_WATCHMAN_RECOVER_WIDGET != WatchmanWindowLifecycle::ExitMessage,
@@ -258,13 +267,61 @@ void PollStartupRegistration(HWND hwnd) {
     }
 }
 
+// SetParent attaches the child thread's input queue to Explorer. Keeping
+// the dashboard off that queue lets a second taskbar click minimize it.
+// Only this small HWND and its message pump run here. Rendering, layout,
+// monitoring and recovery all stay on the dashboard thread.
+std::thread widget_thread;
+DWORD widget_thread_id = 0;
+
 bool IsWidgetHost(HWND hwnd) {
     DWORD process = 0;
     const DWORD thread = GetWindowThreadProcessId(hwnd, &process);
     wchar_t name[64]{};
-    return IsWindow(hwnd) && process == GetCurrentProcessId() && thread == GetCurrentThreadId() &&
+    return IsWindow(hwnd) && process == GetCurrentProcessId() && thread == widget_thread_id &&
         GetClassNameW(hwnd, name, static_cast<int>(std::size(name))) &&
         wcscmp(name, L"WatchmanWidgetClass") == 0;
+}
+
+void StopWidgetHost() {
+    if (!widget_thread.joinable()) return;
+    if (IsWidgetHost(g_widget_hwnd)) SendMessageW(g_widget_hwnd, WM_CLOSE, 0, 0);
+    widget_thread.join();
+    widget_thread_id = 0;
+    g_widget_hwnd = nullptr;
+}
+
+HWND CreateWidgetHost(HWND dashboard, int width, int height) {
+    StopWidgetHost();
+    struct Launch { HWND window; DWORD thread; DWORD error; };
+    try {
+        std::promise<Launch> ready;
+        auto result = ready.get_future();
+        widget_thread = std::thread([dashboard, width, height, start = std::move(ready)]() mutable {
+            const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                L"WatchmanWidgetClass", L"Watchman Widget", WS_POPUP,
+                0, 0, width, height, nullptr, nullptr, GetModuleHandleW(nullptr), dashboard);
+            const DWORD error = window ? ERROR_SUCCESS : GetLastError();
+            start.set_value({window, GetCurrentThreadId(), error});
+            if (!window) return;
+            MSG msg{};
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            // Notify only after WM_NCDESTROY has returned. IsWindow can
+            // still report true while the window procedure is unwinding.
+            if (IsWindow(dashboard))
+                PostMessageW(dashboard, WM_WATCHMAN_RECOVER_WIDGET, reinterpret_cast<WPARAM>(window), 0);
+        });
+        const auto host = result.get();
+        widget_thread_id = host.thread;
+        if (!host.window) SetLastError(host.error);
+        return host.window;
+    } catch (const std::system_error&) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
 }
 
 void SetWidgetResult(Result result) {
@@ -277,6 +334,9 @@ void SetWidgetResult(Result result) {
 
 std::wstring GetMonitoringStatus(bool detailed) {
     std::wstring status;
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+    if (g_renderer && g_renderer->LicensePaused()) return L"Monitoring paused. " + g_renderer->LicenseStatus();
+#endif
     if (g_engine) {
         status = g_engine->GetStartupError();
         if (status.empty() && !g_engine->IsReady()) status = L"Monitoring is starting...";
@@ -395,8 +455,16 @@ void EvaluateWarningNotifications(HWND hwnd) {
     for (size_t i = 0; i < WatchmanSensors::count; ++i) {
         if (!events.temperatures[i]) continue;
         if (!text.empty()) text += L"\n";
-        text += std::wstring(WatchmanSensors::Name(static_cast<WatchmanSensors::Kind>(i))) + L" temperature: " +
-            WatchmanSensors::Format(sample.temperatures.readings[i], now_ms) + L".";
+        const auto kind = static_cast<WatchmanSensors::Kind>(i);
+        const auto& reading = sample.temperatures.readings[i];
+        text += std::wstring(WatchmanSensors::Name(kind)) + L" temperature: " +
+            WatchmanSensors::Format(reading, now_ms);
+        if (kind == WatchmanSensors::Kind::Gpu && !reading.hardware_name.empty()) {
+            auto name = reading.hardware_name.substr(0, 60);
+            for (auto& c : name) if (c < L' ') c = L' ';
+            text += L" (" + name + L")";
+        }
+        text += L".";
     }
     NOTIFYICONDATAW notification{};
     notification.cbSize = sizeof(notification);
@@ -454,21 +522,16 @@ POINT GetFloatingMonitorDefaultPosition(int width, int height) {
 }
 
 constexpr UINT kNetworkAdapterMenuFirstCommand = 1200;
-constexpr UINT kToolsExportMenuFirstCommand = 1400;
-constexpr UINT kFloatingMonitorDisplayMenuFirstCommand = 1600;
-// Keep the native resize, move, Alt+Space, and snap behaviors, but remove the
-// visible Windows caption. Watchman's client-drawn header replaces it.
-constexpr DWORD kMainWindowStyle =
-    WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
-
 void ApplyMainWindowCorners(HWND hwnd, int width, int height) {
     if (!hwnd || width <= 0 || height <= 0) {
         return;
     }
 
-    // Tauri's undecorated window has small physical corner rounding. The
-    // region makes the same result reliable for this Win32 popup on Win10 and
-    // Win11, where WS_POPUP otherwise renders as a square surface.
+    if (IsZoomed(hwnd)) {
+        SetWindowRgn(hwnd, nullptr, TRUE);
+        return;
+    }
+    // Use the same rounded client corners on Windows 10 and 11.
     constexpr int kCornerDiameter = 16;
     HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1,
                                       kCornerDiameter, kCornerDiameter);
@@ -497,19 +560,12 @@ void PreferNativeRoundedCorners(HWND hwnd) {
     );
 }
 
-HICON LoadWatchmanIcon(HINSTANCE instance, int desired_size) {
-    HICON icon = static_cast<HICON>(LoadImageW(
-        instance,
-        MAKEINTRESOURCEW(IDI_WATCHMAN_APP),
-        IMAGE_ICON,
-        desired_size,
-        desired_size,
-        LR_DEFAULTCOLOR | LR_SHARED
-    ));
-    if (!icon) {
-        icon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
-    }
-    return icon;
+using OwnedIcon = std::unique_ptr<std::remove_pointer_t<HICON>, decltype(&DestroyIcon)>;
+OwnedIcon LoadWatchmanIcon(HINSTANCE instance, int desired_size, UINT resource = IDI_WATCHMAN_APP) {
+    // LR_SHARED may return a previously cached size. Request the actual
+    // pixel size so the shell gets the small-size artwork on scaled displays.
+    return OwnedIcon(static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(resource),
+        IMAGE_ICON, desired_size, desired_size, LR_DEFAULTCOLOR)), DestroyIcon);
 }
 
 using NetworkAdapterMenuChoice = std::pair<UINT, std::wstring>;
@@ -521,7 +577,6 @@ struct FloatingMonitorDisplayInfo {
     bool primary = false;
 };
 
-using FloatingMonitorDisplayMenuChoice = std::pair<UINT, std::wstring>;
 
 BOOL CALLBACK CollectFloatingMonitorDisplay(HMONITOR monitor, HDC, LPRECT, LPARAM context) {
     auto* displays = reinterpret_cast<std::vector<FloatingMonitorDisplayInfo>*>(context);
@@ -656,7 +711,7 @@ void ApplyNetworkAdapterSelection(const std::wstring& adapter_id) {
     if (g_main_hwnd) {
         InvalidateRect(g_main_hwnd, nullptr, FALSE);
     }
-    if (g_widget_hwnd) {
+    if (IsWidgetHost(g_widget_hwnd)) {
         InvalidateRect(g_widget_hwnd, nullptr, FALSE);
     }
 }
@@ -669,39 +724,6 @@ bool ApplyNetworkAdapterMenuChoice(UINT command, const std::vector<NetworkAdapte
         }
     }
     return false;
-}
-
-std::vector<FloatingMonitorDisplayMenuChoice> AppendFloatingMonitorDisplayChoices(HMENU menu, UINT first_command) {
-    std::vector<FloatingMonitorDisplayMenuChoice> choices;
-    if (!menu || !g_renderer) {
-        return choices;
-    }
-
-    const std::wstring selected_device = g_renderer->GetFloatingMonitorDisplayDevice();
-    const bool primary_selected = selected_device.empty();
-    AppendMenuW(menu, MF_STRING | (primary_selected ? MF_CHECKED : 0), first_command, L"Primary display");
-    choices.emplace_back(first_command, L"");
-
-    const std::vector<FloatingMonitorDisplayInfo> displays = GetFloatingMonitorDisplays();
-    bool selected_found = primary_selected;
-    UINT command = first_command + 1;
-    for (const FloatingMonitorDisplayInfo& display : displays) {
-        if (display.primary) {
-            continue;
-        }
-        const bool selected = !selected_device.empty() &&
-            _wcsicmp(selected_device.c_str(), display.device.c_str()) == 0;
-        selected_found = selected_found || selected;
-        AppendMenuW(menu, MF_STRING | (selected ? MF_CHECKED : 0), command, display.label.c_str());
-        choices.emplace_back(command, display.device);
-        ++command;
-    }
-
-    if (!selected_found) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | MF_GRAYED | MF_CHECKED, 0, L"Selected display unavailable");
-    }
-    return choices;
 }
 
 void ApplyFloatingMonitorDisplaySelection(const std::wstring& display_device) {
@@ -720,16 +742,6 @@ void ApplyFloatingMonitorDisplaySelection(const std::wstring& display_device) {
 
     g_renderer->SaveSettings();
     UpdateFloatingMonitorState(true);
-}
-
-bool ApplyFloatingMonitorDisplayMenuChoice(UINT command, const std::vector<FloatingMonitorDisplayMenuChoice>& choices) {
-    for (const FloatingMonitorDisplayMenuChoice& choice : choices) {
-        if (choice.first == command) {
-            ApplyFloatingMonitorDisplaySelection(choice.second);
-            return true;
-        }
-    }
-    return false;
 }
 
 bool IsFourDigitYear(const std::wstring& value, int& year) {
@@ -823,7 +835,8 @@ LRESULT HitTestMainWindowFrame(HWND hwnd, LPARAM lParam) {
 auto GetWidgetPreferredSize(const TaskbarMetrics& metrics) {
     return TaskbarWidgetLayout::PreferredSize(
         g_renderer ? g_renderer->GetWidgetMode() : TaskbarWidgetMode::All,
-        TaskbarWidgetLayout::IsVertical(metrics.edge), metrics.thickness, metrics.dpi);
+        TaskbarWidgetLayout::IsVertical(metrics.edge), metrics.thickness, metrics.dpi,
+        g_renderer ? g_renderer->GetTaskbarFont() : TaskbarAppearance::Font::JetBrainsMono);
 }
 
 bool ApplyWidgetTaskbarMetrics(HWND hwnd, const TaskbarMetrics& metrics) {
@@ -836,150 +849,168 @@ bool ApplyWidgetTaskbarMetrics(HWND hwnd, const TaskbarMetrics& metrics) {
     return changed;
 }
 
-void ShowNetworkAdapterPicker(HWND owner_hwnd) {
-    if (!owner_hwnd || !g_renderer || !g_engine) {
-        return;
-    }
+using PickerRows = std::vector<WatchmanPopup::Option>;
 
-    HMENU menu = CreatePopupMenu();
-    if (!menu) {
-        return;
+void ShowGpuPicker(HWND) {
+    if (!g_renderer || !g_renderer->IsSettingsOpen()) return;
+    const auto& gpu = GetDisplayDashboardSnapshot().gpu;
+    const auto& chosen = g_renderer->DraftGpuId();
+    PickerRows rows{{L"Automatic", L"Follow the most active GPU", L"", chosen.empty()}};
+    if (!chosen.empty() && !gpu.Find(chosen))
+        rows.push_back({L"Saved GPU unavailable", L"Using Automatic until it returns", L"", false, false});
+    for (const auto& d : gpu.devices) {
+        const auto* match = gpu.Find(d.id);
+        rows.push_back({d.DisplayName(), !match ? L"Device identity unavailable" :
+            d.type.empty() ? L"Graphics adapter" : d.type, d.id, chosen == d.id, match != nullptr});
     }
-
-    const std::vector<NetworkAdapterMenuChoice> choices =
-        AppendNetworkAdapterChoices(menu, kNetworkAdapterMenuFirstCommand);
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    SetForegroundWindow(owner_hwnd);
-    const UINT selected = TrackPopupMenu(
-        menu,
-        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        cursor.x,
-        cursor.y,
-        0,
-        owner_hwnd,
-        nullptr
-    );
-    DestroyMenu(menu);
-    ApplyNetworkAdapterMenuChoice(selected, choices);
-    PostMessageW(owner_hwnd, WM_NULL, 0, 0);
+    g_renderer->Popup().List(L"Monitored GPU", std::move(rows),
+        [](const auto& id) { g_renderer->SetDraftGpuId(id); });
 }
 
-void ShowFloatingMonitorDisplayPicker(HWND owner_hwnd) {
-    if (!owner_hwnd || !g_renderer) {
-        return;
+void ShowNetworkAdapterPicker(HWND) {
+    if (!g_renderer) return;
+    const auto& current = g_renderer->AdapterChoice();
+    PickerRows rows{{L"Automatic", L"Follow the Windows default route", L"", current.empty()}};
+    bool found = current.empty();
+    for (const auto& d : g_renderer->AdapterChoices()) {
+        const bool checked = _wcsicmp(current.c_str(),d.id.c_str()) == 0;
+        found = found || checked;
+        const auto name = d.description.empty() ? d.name : d.description;
+        auto status = d.is_connected ? L"Connected" : L"Not connected";
+        rows.push_back({name, d.type.empty() ? std::wstring(status) : d.type + L"  \u00B7  " + status,
+                        d.id, checked, !d.id.empty()});
     }
-
-    HMENU menu = CreatePopupMenu();
-    if (!menu) {
-        return;
-    }
-
-    const std::vector<FloatingMonitorDisplayMenuChoice> choices =
-        AppendFloatingMonitorDisplayChoices(menu, kFloatingMonitorDisplayMenuFirstCommand);
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    SetForegroundWindow(owner_hwnd);
-    const UINT selected = TrackPopupMenu(
-        menu,
-        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        cursor.x,
-        cursor.y,
-        0,
-        owner_hwnd,
-        nullptr
-    );
-    DestroyMenu(menu);
-    ApplyFloatingMonitorDisplayMenuChoice(selected, choices);
-    PostMessageW(owner_hwnd, WM_NULL, 0, 0);
+    if (!found) rows.push_back({L"Saved adapter unavailable", L"Waiting for it to reconnect", L"", false, false});
+    g_renderer->Popup().List(L"Network adapter", std::move(rows), ApplyNetworkAdapterSelection);
 }
 
-void ShowToolsExportPicker(HWND owner_hwnd, ToolsExportPicker request) {
-    if (!owner_hwnd || !g_renderer || !g_engine || request == ToolsExportPicker::None) {
-        return;
+void ShowFloatingMonitorDisplayPicker(HWND) {
+    if (!g_renderer) return;
+    const auto& current = g_renderer->GetFloatingMonitorDisplayDevice();
+    PickerRows rows{{L"Primary display",L"",L"",current.empty()}};
+    bool found = current.empty();
+    for (const auto& d : GetFloatingMonitorDisplays()) {
+        if (d.primary) continue;
+        const bool checked = _wcsicmp(current.c_str(),d.device.c_str()) == 0;
+        found = found || checked;
+        rows.push_back({d.label,L"",d.device,checked});
     }
+    if (!found) rows.push_back({L"Saved display unavailable",L"",L"",false,false});
+    g_renderer->Popup().List(L"Floating display",std::move(rows),ApplyFloatingMonitorDisplaySelection);
+}
 
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-
-    const TrafficHistorySnapshot history = g_engine->GetTrafficHistorySnapshot();
-    const UINT first_command = kToolsExportMenuFirstCommand;
+void ShowToolsExportPicker(HWND, ToolsExportPicker request) {
+    if (!g_renderer || !g_engine || request == ToolsExportPicker::None) return;
+    PickerRows rows;
+    std::wstring title;
     if (request == ToolsExportPicker::Period) {
-        static constexpr const wchar_t* kPeriods[] = {
-            L"Daily", L"Weekly", L"Monthly", L"Yearly",
-        };
-        const int selected_period = g_renderer->GetToolsExportPeriodIndex();
-        for (int index = 0; index < static_cast<int>(std::size(kPeriods)); ++index) {
-            AppendMenuW(
-                menu,
-                MF_STRING | (index == selected_period ? MF_CHECKED : 0),
-                first_command + static_cast<UINT>(index),
-                kPeriods[index]
-            );
-        }
+        title = L"Export period";
+        static constexpr const wchar_t* periods[]{L"Daily", L"Weekly", L"Monthly", L"Yearly"};
+        for (int i=0; i<4; ++i)
+            rows.push_back({periods[i],L"",std::to_wstring(i),i==g_renderer->GetToolsExportPeriodIndex()});
     } else if (request == ToolsExportPicker::Month) {
-        const std::vector<std::wstring> months = GetSavedExportMonths(history);
-        if (months.empty()) {
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"No saved months yet");
-        } else {
-            for (size_t index = 0; index < months.size(); ++index) {
-                const bool selected = months[index] == g_renderer->GetToolsExportMonth();
-                const std::wstring label = FormatExportMonthMenuLabel(months[index]);
-                AppendMenuW(
-                    menu,
-                    MF_STRING | (selected ? MF_CHECKED : 0),
-                    first_command + static_cast<UINT>(index),
-                    label.c_str()
-                );
-            }
-        }
-    } else if (request == ToolsExportPicker::Year) {
-        const std::vector<int> years = GetSavedExportYears(history);
-        if (years.empty()) {
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"No saved years yet");
-        } else {
-            for (size_t index = 0; index < years.size(); ++index) {
-                const bool selected = years[index] == g_renderer->GetToolsExportYear();
-                const std::wstring label = std::to_wstring(years[index]);
-                AppendMenuW(
-                    menu,
-                    MF_STRING | (selected ? MF_CHECKED : 0),
-                    first_command + static_cast<UINT>(index),
-                    label.c_str()
-                );
-            }
-        }
+        title = L"Export month";
+        for (const auto& month : GetSavedExportMonths(g_engine->GetTrafficHistorySnapshot()))
+            rows.push_back({FormatExportMonthMenuLabel(month),L"",month,month==g_renderer->GetToolsExportMonth()});
+        if (rows.empty()) rows.push_back({L"No saved months yet",L"",L"",false,false});
+    } else {
+        title = L"Export year";
+        for (int year : GetSavedExportYears(g_engine->GetTrafficHistorySnapshot()))
+            rows.push_back({std::to_wstring(year),L"",std::to_wstring(year),year==g_renderer->GetToolsExportYear()});
+        if (rows.empty()) rows.push_back({L"No saved years yet",L"",L"",false,false});
     }
-
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    SetForegroundWindow(owner_hwnd);
-    const UINT selected = TrackPopupMenu(
-        menu,
-        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        cursor.x,
-        cursor.y,
-        0,
-        owner_hwnd,
-        nullptr
-    );
-    DestroyMenu(menu);
-
-    if (selected >= first_command) {
-        const size_t index = static_cast<size_t>(selected - first_command);
-        if (request == ToolsExportPicker::Period && index < 4) {
-            g_renderer->SetToolsExportPeriodIndex(static_cast<int>(index));
-        } else if (request == ToolsExportPicker::Month) {
-            const std::vector<std::wstring> months = GetSavedExportMonths(history);
-            if (index < months.size()) g_renderer->SetToolsExportMonth(months[index]);
-        } else if (request == ToolsExportPicker::Year) {
-            const std::vector<int> years = GetSavedExportYears(history);
-            if (index < years.size()) g_renderer->SetToolsExportYear(years[index]);
-        }
-        InvalidateRect(owner_hwnd, nullptr, FALSE);
-    }
-    PostMessageW(owner_hwnd, WM_NULL, 0, 0);
+    g_renderer->Popup().List(title,std::move(rows),[request](const std::wstring& value) {
+        if (request==ToolsExportPicker::Month) g_renderer->SetToolsExportMonth(value);
+        else if (request==ToolsExportPicker::Year) g_renderer->SetToolsExportYear(_wtoi(value.c_str()));
+        else g_renderer->SetToolsExportPeriodIndex(_wtoi(value.c_str()));
+    });
 }
+
+namespace {
+bool RevealAppFile(const std::wstring& path) {
+    if (!WatchmanApps::LocalPath(path)) return false;
+    // Ask Explorer to select a local file. Never execute a captured path.
+    wchar_t drive[] = L"A:\\";
+    drive[0] = path[0];
+    if (GetDriveTypeW(drive) == DRIVE_REMOTE) return false;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    auto* item = ILCreateFromPathW(path.c_str());
+    if (!item) return false;
+    const HRESULT hr = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+    ILFree(item);
+    return SUCCEEDED(hr);
+}
+
+std::wstring AppSearchLink(const std::wstring& filename) {
+    // Encode only a filename as one query value. No folder, PID or usage data.
+    if (filename.empty() || filename.find_first_of(L"\\/:") != filename.npos) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, filename.data(),
+        int(filename.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string bytes(size, '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, filename.data(), int(filename.size()),
+            bytes.data(), size, nullptr, nullptr)) return {};
+    std::wstring url = L"https://www.google.com/search?q=";
+    const wchar_t* hex = L"0123456789ABCDEF";
+    for (unsigned char c : bytes) {
+        url += L'%';
+        url += hex[c >> 4];
+        url += hex[c & 15];
+    }
+    return url;
+}
+
+void ShowAppDetails(HWND hwnd, AppActivityItem app) {
+    const auto filename = WatchmanApps::FileName(app.path);
+    const auto name = filename.empty() ? app.name : filename;
+    const auto details = app.path.empty() ?
+        (app.pid == 0 ? L"Windows did not identify a process for these bytes." :
+         app.pid == 4 ? L"Windows kernel traffic has no individual app file." :
+         L"Windows did not provide a file path. The process may have closed or access may be restricted.")
+        : app.path;
+    const auto totals = L"Down " + AppTrafficPresentation::FormatTotalBytes(app.total_download_bytes) +
+        L"   \u00B7   Up " + AppTrafficPresentation::FormatTotalBytes(app.total_upload_bytes);
+    PickerRows rows;
+    if (app.processes.size() > 1)
+        rows.push_back({L"View processes",std::to_wstring(app.processes.size()) + L" processes in this session",L"processes"});
+    if (WatchmanApps::LocalPath(app.path))
+        rows.push_back({L"Open file location",L"Select the file in Explorer",L"reveal"});
+    rows.push_back({L"Copy name",name,L"name"});
+    if (!app.path.empty()) rows.push_back({L"Copy full path",L"Copy the executable location",L"path"});
+    if (!filename.empty())
+        rows.push_back({L"Search online",L"Search Google for the filename only",L"search"});
+    const auto subtitle = app.processes.size() == 1 ? L"PID " + std::to_wstring(app.pid) + L"   \u00B7   " + totals : totals;
+    g_renderer->Popup().List(name,std::move(rows),
+        [hwnd, app=std::move(app), filename, name](const std::wstring& action) {
+            if (action == L"processes") {
+                PickerRows members;
+                for (const auto& process : app.processes) {
+                    auto label = L"PID " + std::to_wstring(process.pid) + (process.running ? L"  \u00B7  Running" : L"  \u00B7  Recent");
+                    auto detail = L"Down " + AppTrafficPresentation::FormatTotalBytes(process.received) +
+                        L"   \u00B7   Up " + AppTrafficPresentation::FormatTotalBytes(process.sent);
+                    members.push_back({label,detail,std::to_wstring(process.pid)});
+                }
+                g_renderer->Popup().List(name,std::move(members),[hwnd](const std::wstring& pid) {
+                    g_renderer->AppActionStatus(WatchmanPopup::Copy(hwnd,pid) ? L"Process ID copied" : L"Clipboard unavailable");
+                }, L"Session totals by process. Select a row to copy its PID.");
+            } else if (action == L"reveal") {
+                if (!RevealAppFile(app.path)) g_renderer->AppActionStatus(L"File unavailable. It may have been moved or deleted.");
+            } else if (action == L"search") {
+                const auto url = AppSearchLink(filename);
+                if (url.empty() || reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL)) <= 32)
+                    g_renderer->AppActionStatus(L"Could not open the default browser.");
+            } else if (action == L"name" || action == L"path") {
+                const bool copied = WatchmanPopup::Copy(hwnd, action == L"name" ? name : app.path);
+                g_renderer->AppActionStatus(!copied ? L"Clipboard unavailable" : action == L"name" ? L"Name copied" : L"Path copied");
+            }
+        }, subtitle, details);
+}
+} // namespace
+
+#ifdef WATCHMAN_STARTUP_RECOVERY_TESTING
+std::wstring AppSearchLinkForTest(const std::wstring& name) { return AppSearchLink(name); }
+#endif
 
 void ShowWidgetContextMenu(HWND owner_hwnd) {
     if (!g_renderer || !g_engine || !owner_hwnd) return;
@@ -1092,7 +1123,7 @@ void ShowWidgetContextMenu(HWND owner_hwnd) {
         break;
     case 1006:
         g_engine->ResetSession();
-        InvalidateRect(g_widget_hwnd, nullptr, FALSE);
+        if (IsWidgetHost(g_widget_hwnd)) InvalidateRect(g_widget_hwnd, nullptr, FALSE);
         InvalidateRect(g_main_hwnd, nullptr, FALSE);
         break;
     case 1007:
@@ -1122,7 +1153,10 @@ bool AddTrayIcon(HWND hwnd) {
     nid.uID = TRAY_ICON_ID;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_WATCHMAN_TRAY;
-    nid.hIcon = LoadWatchmanIcon(GetModuleHandleW(nullptr), GetSystemMetrics(SM_CXSMICON));
+    const int size = GetSystemMetrics(SM_CXSMICON);
+    auto icon = LoadWatchmanIcon(GetModuleHandleW(nullptr), size, IDI_WATCHMAN_TRAY);
+    if (!icon) icon = LoadWatchmanIcon(GetModuleHandleW(nullptr), size);
+    nid.hIcon = icon ? icon.get() : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
     wcscpy_s(nid.szTip, L"Watchman");
     // Refresh an existing icon, or recreate it if Explorer has dropped it.
     return Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE ||
@@ -1232,7 +1266,7 @@ void ShowFloatingMonitorContextMenu(HWND owner_hwnd, POINT position) {
 
     if (selected == settings) {
         g_renderer->OpenFloatingMonitorSettings();
-        ShowWindow(g_main_hwnd, SW_RESTORE);
+        ShowWindow(g_main_hwnd, IsIconic(g_main_hwnd) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(g_main_hwnd);
         SetFocus(g_main_hwnd);
         InvalidateRect(g_main_hwnd, nullptr, FALSE);
@@ -1353,6 +1387,16 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (widget_enabled ? MF_CHECKED : 0), 2002, widget_enabled ? L"Hide Taskbar Widget" : L"Show Taskbar Widget");
     AppendMenuW(menu, MF_STRING | (floating_enabled ? MF_CHECKED : 0), 2004, floating_enabled ? L"Hide Floating Monitor" : L"Show Floating Monitor");
     AppendMenuW(menu, MF_STRING, 2005, L"Floating monitor options...");
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+#ifdef WATCHMAN_PRODUCTION
+    const auto label = L"License - " + g_renderer->LicenseStatus();
+#elif defined(WATCHMAN_LICENSE_ACTIVATION)
+    const auto label = L"Sandbox license - " + g_renderer->LicenseStatus();
+#else
+    const auto label = L"License preview - " + g_renderer->LicenseStatus();
+#endif
+    AppendMenuW(menu, MF_STRING, 2009, label.c_str());
+#endif
     AppendMenuW(menu, MF_STRING, 2008, L"Monitoring status...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 2007, L"Run as administrator");
@@ -1393,6 +1437,14 @@ void ShowTrayMenu(HWND hwnd) {
     case 2005:
         ShowFloatingMonitorContextMenu(hwnd, cursor);
         break;
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+    case 2009:
+        g_renderer->OpenLicensePreview();
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+#endif
     case 2008:
         MessageBoxW(hwnd, GetMonitoringStatus(true).c_str(), L"Watchman monitoring status", MB_OK | MB_ICONINFORMATION);
         break;
@@ -1411,16 +1463,6 @@ void ShowTrayMenu(HWND hwnd) {
 }
 
 
-
-void ShowMainPage(ActiveTab tab) {
-    if (!g_renderer || !g_main_hwnd) return;
-    g_renderer->DismissSettings();
-    g_renderer->SetActiveTab(tab);
-
-    ShowWindow(g_main_hwnd, SW_RESTORE);
-    SetForegroundWindow(g_main_hwnd);
-    InvalidateRect(g_main_hwnd, nullptr, FALSE);
-}
 
 namespace {
 class InstanceGuard {
@@ -1484,7 +1526,7 @@ void ShutdownWatchman() {
     tm_set_widget_command_target(nullptr, 0, 0);
     tm_restore_taskbar_layout();
     if (IsWindow(g_main_hwnd)) DestroyWindow(g_main_hwnd);
-    if (IsWidgetHost(g_widget_hwnd)) DestroyWindow(g_widget_hwnd);
+    StopWidgetHost();
     if (IsWindow(g_floating_monitor_hwnd)) DestroyWindow(g_floating_monitor_hwnd);
     delete g_engine; // Stop/join/flush is idempotent, including partial startup.
     g_engine = nullptr;
@@ -1514,15 +1556,13 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
         for (int index = 0; index < argument_count; ++index) arguments.emplace_back(argv[index]);
         LocalFree(argv);
     }
-    const bool uninstall_cleanup = std::find(arguments.begin(), arguments.end(), L"--uninstall-cleanup") != arguments.end();
-    if (uninstall_cleanup) {
-        // NSIS calls this before deleting the binary. Use the same ownership-
-        // checked backend as the UI toggle, without opening a window/profile.
-        const auto cleanup = WatchmanStartup::ApplyForCurrentUser({0, false, false, {}});
-        return cleanup.error ? 2 : 0;
+#ifdef WATCHMAN_INSTALLED_TEST
+    if (std::find(arguments.begin(), arguments.end(), L"--uninstall-cleanup") != arguments.end()) {
+        const auto result = WatchmanStartup::ApplyForCurrentUser({0, false, false, {}});
+        return result.error ? 2 : 0;
     }
+#endif
     const auto launch = WatchmanRuntime::ParseArguments(arguments);
-    const bool migrate_only = std::find(arguments.begin(), arguments.end(), L"--migrate-only") != arguments.end();
     if (launch.replace_pid && launch.replace_pid != GetCurrentProcessId()) {
         HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, launch.replace_pid);
         if (previous) {
@@ -1545,6 +1585,20 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
                 if (existing) {
                     DWORD pid = 0;
                     GetWindowThreadProcessId(existing, &pid);
+#ifdef WATCHMAN_TASKBAR_PREVIEW
+                    // Do not silently activate the installed app and pretend the
+                    // preview started: the shared instance guard spans builds.
+                    wchar_t other_path[32768]{}, this_path[32768]{};
+                    DWORD other_length = 32768;
+                    HANDLE other = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                    const bool other_known = other && QueryFullProcessImageNameW(other, 0, other_path, &other_length);
+                    if (other) CloseHandle(other);
+                    const DWORD this_length = GetModuleFileNameW(nullptr, this_path, 32768);
+                    if (!other_known || !this_length || _wcsicmp(other_path, this_path) != 0) {
+                        MessageBoxW(nullptr, L"Another Watchman is already running. Exit it from its tray menu, then open the TEST build again. Nothing was uninstalled.", L"Watchman TEST build", MB_OK | MB_ICONINFORMATION);
+                        return 0;
+                    }
+#endif
                     AllowSetForegroundWindow(pid);
                     PostMessageW(existing, WM_WATCHMAN_ACTIVATE, 0, 0);
                 } else MessageBoxW(nullptr, L"Watchman is already starting. Use its tray icon once startup completes.", L"Watchman", MB_OK | MB_ICONINFORMATION);
@@ -1555,33 +1609,30 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
         return 1;
     }
 
-    // Preserve the official native migration before any engine/storage work.
-    // The read-only history selector then uses this completed native profile;
-    // it must never replace the copy, backup, or migration-marker contract.
+#ifdef WATCHMAN_INSTALLED_TEST
+    // The official migration returns immediately for an existing v2 profile.
     try { PrepareNativeProfile(); }
     catch (const std::exception& error) {
-        if (!migrate_only) MessageBoxA(nullptr, error.what(), "Watchman could not prepare this profile. Original files retained.", MB_ICONERROR);
+        MessageBoxA(nullptr, error.what(), "Watchman could not prepare this profile. Original files retained.", MB_ICONERROR);
         return 2;
     }
-    if (migrate_only) return 0;
-
+#endif
     // Record only after owning the guard: duplicate launches must not open a
     // competing stream and overwrite the running instance's transition log.
     // Keep the original entry timestamp, including any replacement wait.
     WatchmanStartupDiagnostics::RecordAt("process", launch.startup ? "quiet-launch" : "interactive-launch",
                                          process_started_at_ms);
 
-    // Initialize WinSock (needed for ping sockets and general networking)
-    WSADATA wsaData;
-    WSAStartup(MAKEWORD(2, 2), &wsaData);
+    WatchmanStartupDiagnostics::Record("process", "profile-ready");
     const HRESULT com_initialize_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool com_initialized = SUCCEEDED(com_initialize_result);
     WatchmanFonts::GdiRegistration bundled_gdi_fonts;
     struct RuntimeCleanup {
         bool com;
+        bool winsock = false;
         ~RuntimeCleanup() {
             ShutdownWatchman();
-            WSACleanup();
+            if (winsock) WSACleanup();
             if (com) CoUninitialize();
         }
     } runtime_cleanup{com_initialized};
@@ -1596,19 +1647,23 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
     // widget can appear without waiting for storage, app tracking, or WMI.
     g_renderer = new AppRenderer();
     g_renderer->LoadSettings();
+    WatchmanStartupDiagnostics::Record("ui", "settings-ready");
     // Startup reconciliation starts only after the widget/tray/loop are ready.
     // Task Scheduler RPC and all registration I/O belong to a separate owner,
     // not this pre-widget window-thread path. Existing saved Off is respected.
 
     // 1. Register Main Window Class
+    // The class and window borrow these handles for the whole message loop.
+    const auto large_icon = LoadWatchmanIcon(hInstance, GetSystemMetrics(SM_CXICON));
+    const auto small_icon = LoadWatchmanIcon(hInstance, GetSystemMetrics(SM_CXSMICON));
     WNDCLASSEXW wcex = {};
     wcex.cbSize = sizeof(WNDCLASSEXW);
     wcex.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wcex.lpfnWndProc = WndProc;
     wcex.hInstance = hInstance;
     wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wcex.hIcon = LoadWatchmanIcon(hInstance, 256);
-    wcex.hIconSm = LoadWatchmanIcon(hInstance, GetSystemMetrics(SM_CXSMICON));
+    wcex.hIcon = large_icon ? large_icon.get() : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    wcex.hIconSm = small_icon ? small_icon.get() : wcex.hIcon;
     wcex.hbrBackground = nullptr; // Let Direct2D/DWM draw background
     wcex.lpszClassName = L"WatchmanWindowClass";
     RegisterClassExW(&wcex);
@@ -1624,6 +1679,42 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
     wcex_widget.lpszClassName = L"WatchmanWidgetClass";
     RegisterClassExW(&wcex_widget);
 
+    // Keep the larger, readable default inside the available desktop, including
+    // laptop screens with short work areas. These are final on-screen dimensions.
+    RECT main_work_area{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &main_work_area, 0);
+    const auto main_size = UIStyle::InitialWindowSize(
+        main_work_area.right - main_work_area.left, main_work_area.bottom - main_work_area.top);
+    g_main_hwnd = CreateWindowExW(
+        WatchmanWindowLifecycle::MainExStyle,
+        L"WatchmanWindowClass",
+        L"WATCHMAN",
+        WatchmanWindowLifecycle::MainStyle,
+        main_work_area.left + (main_work_area.right - main_work_area.left - main_size.width) / 2,
+        main_work_area.top + (main_work_area.bottom - main_work_area.top - main_size.height) / 2,
+        main_size.width, main_size.height,
+        nullptr, nullptr, hInstance, nullptr
+    );
+
+    if (!g_main_hwnd) {
+        return FALSE;
+    }
+
+    // The embedded widget's hook posts commands straight to this UI thread.
+    tm_set_widget_command_target(
+        g_main_hwnd,
+        WM_WATCHMAN_WIDGET_MENU,
+        WM_WATCHMAN_WIDGET_DATA
+    );
+
+    // Try the widget as soon as its hidden message target exists. It can
+    // show placeholders before Winsock, monitoring and the floating window.
+    // Never create the child with a null repaint/recovery target.
+    WatchmanStartupDiagnostics::Record("widget", "first-attempt");
+    UpdateWidgetState(true);
+
+    WSADATA wsaData{};
+    runtime_cleanup.winsock = WSAStartup(MAKEWORD(2, 2), &wsaData) == 0;
     WNDCLASSEXW wcex_floating = {};
     wcex_floating.cbSize = sizeof(WNDCLASSEXW);
     wcex_floating.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
@@ -1633,10 +1724,6 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
     wcex_floating.hbrBackground = nullptr;
     wcex_floating.lpszClassName = L"WatchmanFloatingMonitorClass";
     RegisterClassExW(&wcex_floating);
-
-    // This creates/attaches a lightweight host even while the shell is still
-    // starting. Backend constructors never run on this window thread.
-    UpdateWidgetState(true);
 
     g_floating_monitor_hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
@@ -1650,47 +1737,20 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
     // Construction and Start only publish lightweight state/create a worker.
     // Storage, ETW, PDH and adapter setup run on that owned worker.
     g_engine = new WatchmanEngine();
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+    g_engine->SetMonitoringSeconds(g_renderer->MonitoringSeconds());
+#endif
     g_engine->SetNetworkAdapterId(g_renderer->GetNetworkAdapterId());
     g_engine->Start();
 
-    // Keep the larger, readable default inside the available desktop, including
-    // laptop screens with short work areas. These are final on-screen dimensions.
-    RECT main_work_area{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &main_work_area, 0);
-    const auto main_size = UIStyle::InitialWindowSize(
-        main_work_area.right - main_work_area.left, main_work_area.bottom - main_work_area.top);
-    g_main_hwnd = CreateWindowExW(
-        0,
-        L"WatchmanWindowClass",
-        L"WATCHMAN",
-        kMainWindowStyle,
-        main_work_area.left + (main_work_area.right - main_work_area.left - main_size.width) / 2,
-        main_work_area.top + (main_work_area.bottom - main_work_area.top - main_size.height) / 2,
-        main_size.width, main_size.height,
-        nullptr, nullptr, hInstance, nullptr
-    );
-
-    if (!g_main_hwnd) {
-        return FALSE;
-    }
-
-    SendMessageW(g_main_hwnd, WM_SETICON, ICON_BIG,
-                 reinterpret_cast<LPARAM>(LoadWatchmanIcon(hInstance, 256)));
-    SendMessageW(g_main_hwnd, WM_SETICON, ICON_SMALL,
-                 reinterpret_cast<LPARAM>(LoadWatchmanIcon(hInstance, GetSystemMetrics(SM_CXSMICON))));
+    SendMessageW(g_main_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wcex.hIcon));
+    SendMessageW(g_main_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wcex.hIconSm));
 
     PreferNativeRoundedCorners(g_main_hwnd);
     ApplyMainWindowCorners(
         g_main_hwnd,
         main_size.width,
         main_size.height
-    );
-
-    // The embedded widget's hook posts commands straight to this UI thread.
-    tm_set_widget_command_target(
-        g_main_hwnd,
-        WM_WATCHMAN_WIDGET_MENU,
-        WM_WATCHMAN_WIDGET_DATA
     );
 
     ApplyMainWindowTheme(g_main_hwnd);
@@ -1703,8 +1763,6 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
     if (WM_TASKBAR_CREATED) ChangeWindowMessageFilterEx(g_main_hwnd, WM_TASKBAR_CREATED, MSGFLT_ALLOW, nullptr);
     PresentMainWindowForLaunch(launch, nCmdShow);
 
-    // Run initial widget state based on loaded settings
-    UpdateWidgetState(true);
     UpdateFloatingMonitorState(false);
 
     // Timer 1 animates only the visible, restored foreground main window.
@@ -1728,8 +1786,28 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
     return static_cast<int>(msg.wParam);
 }
 
+void PaintWidget(HWND hwnd) {
+    if (!g_renderer || hwnd != g_widget_hwnd || g_shutting_down || !g_renderer->IsWidgetEnabled() ||
+        !IsWidgetHost(hwnd) || !IsWindowVisible(hwnd)) return;
+    const DashboardSnapshot snapshot = GetDisplayDashboardSnapshot();
+    g_renderer->AllowWidgetGpuRetry((!g_engine || !g_engine->IsSpeedTestRunning()) &&
+        (!IsWindowVisible(g_main_hwnd) || GetForegroundWindow() != g_main_hwnd));
+    g_renderer->RenderWidget(hwnd, snapshot);
+    const auto paint = g_renderer->GetWidgetPaintResult();
+    static bool first_frame_recorded = false;
+    if (!first_frame_recorded && paint.success && paint.submitted) {
+        first_frame_recorded = true;
+        WatchmanStartupDiagnostics::Record("widget", "first-frame");
+    }
+    if (g_awaiting_hidden_widget_frame && !IsWindowVisible(g_main_hwnd) &&
+        snapshot.sample_sequence > g_dashboard_hidden_at_sample && paint.success && paint.submitted) {
+        g_awaiting_hidden_widget_frame = false;
+        WatchmanStartupDiagnostics::Record("widget", "measurement-after-dashboard-hide");
+    }
+}
+
 void UpdateWidgetState(bool force_reembed) {
-    if (!g_renderer || g_shutting_down) return;
+    if (!g_renderer || g_shutting_down || !IsWindow(g_main_hwnd)) return;
     struct RetryCompletion {
         ~RetryCompletion() { g_widget_retry.Complete(g_widget_result, GetTickCount64()); }
     } retry_completion;
@@ -1778,9 +1856,7 @@ void UpdateWidgetState(bool force_reembed) {
     const bool host_ready = WatchmanWidgetRuntime::EnsureHost(g_widget_hwnd, enabled, g_shutting_down,
         IsWidgetHost, [&] {
             const auto size = GetWidgetPreferredSize(metrics);
-            const HWND host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                L"WatchmanWidgetClass", L"Watchman Widget", WS_POPUP,
-                0, 0, size.width, size.height, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            const HWND host = CreateWidgetHost(g_main_hwnd, size.width, size.height);
             if (host) WatchmanStartupDiagnostics::Record("widget", "host-created");
             return host;
         });
@@ -1834,7 +1910,7 @@ void UpdateWidgetState(bool force_reembed) {
         InvalidateRect(host, nullptr, FALSE);
         if (showing) ShowWindow(host, SW_SHOWNOACTIVATE);
         // Obtain an actual checked submission, not just a pending WM_PAINT.
-        UpdateWindow(host);
+        PaintWidget(host);
     }
     if (!IsWidgetHost(host) || g_widget_hwnd != host) {
         SetWidgetResult({Status::AttachFailed, ERROR_INVALID_WINDOW_HANDLE});
@@ -1927,17 +2003,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         // but let Watchman's client surface occupy that otherwise invisible frame.
         return 0;
 
-    case WM_NCHITTEST: {
-        // Let DWM handle anything it owns first. The rest of the title area is
-        // client-drawn, so we provide resize edges and a native drag region.
-        LRESULT dwm_result = 0;
-        if (DwmDefWindowProc(hwnd, message, wParam, lParam, &dwm_result)) {
-            return dwm_result;
-        }
+    case WM_NCACTIVATE:
+        // Keep the custom titlebar when Explorer activates the app.
+        return DefWindowProcW(hwnd, message, wParam, -1);
+    case WM_NCHITTEST:
+        // No invisible native caption buttons over Watchman's own controls.
         return HitTestMainWindowFrame(hwnd, lParam);
-    }
 
     case WM_KEYDOWN:
+        if (g_renderer && g_renderer->Popup().Open()) {
+            const bool repeated = (static_cast<ULONG_PTR>(lParam) & (1ULL << 30)) != 0;
+            if (!repeated || (wParam != VK_RETURN && wParam != VK_SPACE))
+                g_renderer->Popup().Key(hwnd, wParam);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (g_renderer && g_renderer->MainGraphicsUnavailable()) {
             if (wParam == VK_ESCAPE) PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0; // No keyboard actions on an invisible modal/page.
@@ -1961,6 +2041,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+        if (g_renderer && (wParam != VK_RETURN || !(static_cast<ULONG_PTR>(lParam) & (1ULL << 30))) &&
+            g_renderer->HandleLicenseKey(hwnd,wParam)) {
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        }
+#endif
         if (g_renderer && g_renderer->HandleSettingsNumericKeyDown(wParam)) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1968,8 +2055,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         break;
 
     case WM_CHAR:
+        if (g_renderer && g_renderer->Popup().Open()) {
+            g_renderer->Popup().Character(static_cast<wchar_t>(wParam));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (g_renderer && (g_renderer->MainGraphicsUnavailable() ||
                 g_renderer->IsUpdatePromptOpen() || g_renderer->IsWelcomeTourOpen())) return 0;
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+        if (g_renderer && g_renderer->HandleLicenseCharacter(static_cast<wchar_t>(wParam))) {
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        }
+#endif
         if (g_renderer && g_renderer->HandleSettingsNumericCharacter(static_cast<wchar_t>(wParam))) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1985,15 +2083,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 IsIconic(hwnd) != FALSE, GetForegroundWindow() == hwnd);
         }
         else if (wParam == 2) {
-            // Metrics refresh timer is now handled by WatchmanEngine in the background!
-            // Publish exactly one sample for both the main dashboard and the
-            // taskbar widget, then let their paint messages consume that copy.
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+            if (g_renderer) g_renderer->RefreshLicensePreview();
+#endif
+#ifdef WATCHMAN_LICENSE_ACTIVATION
+            if (g_engine && g_renderer) g_engine->SetMonitoringSeconds(g_renderer->MonitoringSeconds());
+#endif
+            // All three surfaces consume one immutable copy of the engine sample.
             RefreshDisplayDashboardSnapshot();
             if (g_awaiting_hidden_widget_frame && !IsWindowVisible(hwnd) &&
                 g_display_dashboard_snapshot.sample_sequence > g_dashboard_hidden_at_sample && g_renderer)
                 g_renderer->InvalidateWidgetFrame(); // One new accepted sample after the visibility transition.
             TickUpdates(hwnd);
-            EvaluateWarningNotifications(hwnd);
+            if (g_engine && g_engine->MonitoringAllowed()) EvaluateWarningNotifications(hwnd);
             if (g_floating_monitor_hwnd && IsWindowVisible(g_floating_monitor_hwnd)) {
                 InvalidateRect(g_floating_monitor_hwnd, nullptr, FALSE);
             }
@@ -2021,9 +2123,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            if (IsWidgetHost(g_widget_hwnd) && g_renderer->IsWidgetEnabled()) {
-                InvalidateRect(g_widget_hwnd, nullptr, FALSE);
-            }
+            // Refresh on the renderer's own thread. Explorer can coalesce or
+            // suppress child WM_PAINT messages while the dashboard is hidden.
+            // Keep WM_PAINT for unsolicited exposure and layout changes.
+            PaintWidget(g_widget_hwnd);
         }
         else if (wParam == 3) {
             PollStartupRegistration(hwnd);
@@ -2057,6 +2160,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         }
         break;
     case WM_ACTIVATE:
+        if (LOWORD(wParam) == WA_INACTIVE && g_renderer) g_renderer->Popup().Close();
         UpdateMainUiActivity(hwnd, IsWindowVisible(hwnd) != FALSE, HIWORD(wParam) != 0,
             LOWORD(wParam) != WA_INACTIVE);
         if (LOWORD(wParam) != WA_INACTIVE) {
@@ -2070,7 +2174,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     case WM_CANCELMODE:
         EndMenu();
         break;
+    case WM_WATCHMAN_PAINT_WIDGET:
+        PaintWidget(reinterpret_cast<HWND>(wParam));
+        return 0;
     case WM_WATCHMAN_RECOVER_WIDGET:
+        if (g_shutting_down || reinterpret_cast<HWND>(wParam) != g_widget_hwnd ||
+            IsWidgetHost(g_widget_hwnd)) return 0;
+        StopWidgetHost();
+        g_widget_binding_reset_pending = true;
         g_widget_retry.Wake();
         UpdateWidgetState(true);
         UpdateFloatingMonitorState(false);
@@ -2082,7 +2193,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         ShowWidgetContextMenu(hwnd);
         break;
     case WM_WATCHMAN_WIDGET_DATA:
-        ShowMainPage(ActiveTab::Data);
+        if (!g_renderer) break;
+#if defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
+        if (g_renderer->LicensePaused()) {
+            g_renderer->OpenLicensePreview();
+        } else
+#endif
+        {
+            g_renderer->DismissSettings();
+            g_renderer->SetActiveTab(ActiveTab::Data);
+        }
+        WatchmanWindowLifecycle::OpenFromWidget(hwnd);
         break;
     case WM_WATCHMAN_ACTIVATE:
         if (g_main_hwnd) {
@@ -2124,7 +2245,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                         WatchmanStartupDiagnostics::Record("speed-ui", SpeedTestPhaseName(speed.phase));
                     }
                 }
-                if (tab == ActiveTab::Tools) diagnostics = g_engine->GetDiagnosticsSnapshot();
+                if (tab == ActiveTab::Tools && !g_renderer->IsSettingsOpen()) diagnostics = g_engine->GetDiagnosticsSnapshot();
 
                 g_renderer->SetRuntimeStatus(GetMonitoringStatus(false));
                 g_renderer->Render(
@@ -2158,6 +2279,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         auto* minmax = reinterpret_cast<MINMAXINFO*>(lParam);
         MONITORINFO monitor{sizeof(MONITORINFO)};
         const bool have_work_area = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor) != FALSE;
+        if (have_work_area) {
+            // A full-client frame has no non-client border to extend off-screen.
+            minmax->ptMaxPosition = {monitor.rcWork.left - monitor.rcMonitor.left,
+                                     monitor.rcWork.top - monitor.rcMonitor.top};
+            minmax->ptMaxSize = {monitor.rcWork.right - monitor.rcWork.left,
+                                 monitor.rcWork.bottom - monitor.rcWork.top};
+        }
         minmax->ptMinTrackSize.x = have_work_area
             ? (std::min)(static_cast<LONG>(UIStyle::MIN_WINDOW_WIDTH), monitor.rcWork.right - monitor.rcWork.left)
             : static_cast<LONG>(UIStyle::MIN_WINDOW_WIDTH);
@@ -2182,13 +2310,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             TrackMouseEvent(&tracking);
             int x = static_cast<short>(LOWORD(lParam));
             int y = static_cast<short>(HIWORD(lParam));
-            g_renderer->OnMouseMove(x, y);
+            if (g_renderer->Popup().Open()) g_renderer->Popup().Move(float(x), float(y));
+            else g_renderer->OnMouseMove(x, y);
             RequestPointerRepaint(hwnd);
+        }
+        break;
+
+    case WM_LBUTTONUP:
+        if (GetCapture() == hwnd) ReleaseCapture();
+        break;
+
+    case WM_CAPTURECHANGED:
+        if (g_renderer) {
+            g_renderer->Popup().EndDrag();
+            g_renderer->EndSettingsScroll();
         }
         break;
 
     case WM_MOUSELEAVE:
         if (g_renderer) {
+            if (g_renderer->Popup().Open() && GetCapture() != hwnd) g_renderer->Popup().Move(-10000,-10000);
             g_renderer->OnMouseMove(-10000, -10000);
             RequestPointerRepaint(hwnd);
         }
@@ -2196,13 +2337,46 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
     case WM_MOUSEWHEEL:
         if (g_renderer) {
-            g_renderer->OnMouseWheel(GET_WHEEL_DELTA_WPARAM(wParam));
+            if (g_renderer->Popup().Open()) g_renderer->Popup().Wheel(GET_WHEEL_DELTA_WPARAM(wParam));
+            else g_renderer->OnMouseWheel(GET_WHEEL_DELTA_WPARAM(wParam), GetForegroundWindow() == hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
 
+    case WM_RBUTTONUP:
+        if (g_renderer && g_renderer->Popup().Open()) {
+            g_renderer->Popup().Close();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (g_renderer) {
+            if (const auto* app = g_renderer->AppAt(GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam))) {
+                ShowAppDetails(hwnd, *app);
+                InvalidateRect(hwnd,nullptr,FALSE);
+                return 0;
+            }
+        }
+        break;
+
+    case WM_XBUTTONUP:
+        if (GET_XBUTTON_WPARAM(wParam) == XBUTTON1 && g_renderer && g_renderer->IsSettingsOpen() &&
+            !g_renderer->MainGraphicsUnavailable() && !g_renderer->IsWelcomeTourOpen() &&
+            !g_renderer->IsUpdatePromptOpen()) {
+            if (g_renderer->Popup().Open()) g_renderer->Popup().Close();
+            else g_renderer->DismissSettings();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return TRUE;
+        }
+        break;
+
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
+        if (g_renderer && g_renderer->Popup().Open()) {
+            if (message == WM_LBUTTONDOWN)
+                g_renderer->Popup().Down(hwnd, float(GET_X_LPARAM(lParam)), float(GET_Y_LPARAM(lParam)));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (g_renderer) {
             // A double-click message replaces the second button-down. Do not
             // discard it for theme/+/- controls, but never let the second half
@@ -2214,6 +2388,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             int y = static_cast<short>(HIWORD(lParam));
             bool widget_was_enabled = g_renderer->IsWidgetEnabled();
             const TaskbarWidgetMode previous_widget_mode = g_renderer->GetWidgetMode();
+            const auto previous_taskbar_font = g_renderer->GetTaskbarFont();
             bool autostart_was_enabled = g_renderer->IsAutostartEnabled();
             const std::wstring adapter_was_selected = g_renderer->GetNetworkAdapterId();
             const ThemeMode previous_theme = g_renderer->GetTheme();
@@ -2225,6 +2400,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 g_renderer->OnLButtonDown(hwnd, x, y, *g_engine);
             }
 
+            if (g_renderer->TakeGpuPickerRequest()) ShowGpuPicker(hwnd);
             if (g_renderer->TakeNetworkAdapterPickerRequest()) {
                 ShowNetworkAdapterPicker(hwnd);
             }
@@ -2242,16 +2418,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             if (previous_theme != g_renderer->GetTheme()) ApplyMainWindowTheme(hwnd);
             
             InvalidateRect(hwnd, nullptr, FALSE);
-            // Draft-only clicks need repaint, not dozens of unchanged Registry writes.
+            // Settings saves report their own persistence result.
             if (!welcome_was_open && !update_was_open && !update_check_requested &&
-                (!g_renderer->IsSettingsOpen() || preferences_applied)) g_renderer->SaveSettings();
+                !g_renderer->IsSettingsOpen()) g_renderer->SaveSettings();
             
             if (autostart_was_enabled != g_renderer->IsAutostartEnabled())
                 RequestStartupRegistration(g_renderer->IsAutostartEnabled(), true);
 
             bool widget_changed =
                 widget_was_enabled != g_renderer->IsWidgetEnabled() ||
-                previous_widget_mode != g_renderer->GetWidgetMode();
+                previous_widget_mode != g_renderer->GetWidgetMode() ||
+                previous_taskbar_font != g_renderer->GetTaskbarFont();
             if (widget_changed) {
                 UpdateWidgetState(true);
             }
@@ -2263,7 +2440,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                     g_engine->RefreshNetworkDetails();
                 }
                 UpdateFloatingMonitorState(g_renderer->TakeFloatingMonitorResetPositionRequest());
-                if (g_widget_hwnd) {
+                if (IsWidgetHost(g_widget_hwnd)) {
                     InvalidateRect(g_widget_hwnd, nullptr, FALSE);
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -2280,9 +2457,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (LOWORD(lParam) == NIN_BALLOONHIDE || LOWORD(lParam) == NIN_BALLOONTIMEOUT) {
             g_update_balloon_active = false;
+        } else if (LOWORD(lParam) == WM_LBUTTONDOWN) {
+            // A double-click sends DOWN, UP, DBLCLK, UP. Handle the first
+            // press only, then keep the traditional double-click to open.
+            WatchmanWindowLifecycle::ToggleFromTray(hwnd);
         } else if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
-            ShowWindow(g_main_hwnd, SW_RESTORE);
-            SetForegroundWindow(g_main_hwnd);
+            WatchmanWindowLifecycle::OpenFromTray(hwnd);
         } else if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
             ShowTrayMenu(hwnd);
         }
@@ -2332,9 +2512,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         tm_set_widget_command_target(nullptr, 0, 0);
         if (g_tray_worker) g_tray_worker->Cancel(); // Join/remove after history flush, not inside WM_DESTROY.
         tm_restore_taskbar_layout();
-        if (IsWidgetHost(g_widget_hwnd)) {
-            DestroyWindow(g_widget_hwnd);
-        }
+        StopWidgetHost();
         if (g_floating_monitor_hwnd) {
             DestroyWindow(g_floating_monitor_hwnd);
         }
@@ -2342,6 +2520,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         break;
 
     case WM_SETTINGCHANGE:
+        if (g_renderer) {
+            g_renderer->RefreshAnimationPreference();
+            if (g_renderer->IsSettingsOpen()) g_renderer->RefreshTaskbarPreviewTheme();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         if (g_renderer && g_renderer->GetTheme() == ThemeMode::System) {
             g_renderer->SetTheme(ThemeMode::System);
             ApplyMainWindowTheme(hwnd);
@@ -2385,69 +2568,49 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 }
 
 LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    // Never call the renderer or synchronously send to the dashboard here.
+    // The dashboard may already be waiting for a native window operation.
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    const auto dashboard = reinterpret_cast<HWND>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    const auto notify = [&](UINT event) {
+        if (dashboard) PostMessageW(dashboard, event, reinterpret_cast<WPARAM>(hwnd), 0);
+    };
     switch (message) {
-    case WM_NCHITTEST:
-        return HTCLIENT;
-
-    case WM_ERASEBKGND:
-        return 1;
-
-    case WM_PAINT:
-        {
-            PAINTSTRUCT ps;
-            BeginPaint(hwnd, &ps);
-            if (g_renderer && hwnd == g_widget_hwnd && !g_shutting_down && g_renderer->IsWidgetEnabled()) {
-                const DashboardSnapshot snapshot = GetDisplayDashboardSnapshot();
-                g_renderer->AllowWidgetGpuRetry((!g_engine || !g_engine->IsSpeedTestRunning()) &&
-                    (!IsWindowVisible(g_main_hwnd) || GetForegroundWindow() != g_main_hwnd));
-                g_renderer->RenderWidget(hwnd, snapshot);
-                const auto paint = g_renderer->GetWidgetPaintResult();
-                static bool first_frame_recorded = false;
-                if (!first_frame_recorded && paint.success && paint.submitted) {
-                    first_frame_recorded = true;
-                    WatchmanStartupDiagnostics::Record("widget", "first-frame");
-                }
-                if (g_awaiting_hidden_widget_frame && !IsWindowVisible(g_main_hwnd) &&
-                    snapshot.sample_sequence > g_dashboard_hidden_at_sample && paint.success && paint.submitted) {
-                    g_awaiting_hidden_widget_frame = false;
-                    WatchmanStartupDiagnostics::Record("widget", "measurement-after-dashboard-hide");
-                }
-            }
-            EndPaint(hwnd, &ps);
-        }
-        break;
-
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE; // Keep both clicks without activating the taskbar.
+    case WM_NCHITTEST: return HTCLIENT;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        notify(WM_WATCHMAN_PAINT_WIDGET);
+        return 0;
+    }
     case WM_DPICHANGED:
     case WM_DISPLAYCHANGE:
-        if (!g_shutting_down && IsWindow(g_main_hwnd))
-            PostMessageW(g_main_hwnd, WM_WATCHMAN_DISPLAY_RECOVERY, 0, 0);
+        notify(WM_WATCHMAN_DISPLAY_RECOVERY);
         return 0;
-
-    case WM_NCDESTROY:
-        if (hwnd == g_widget_hwnd) {
-            g_widget_hwnd = nullptr;
-            g_widget_binding_reset_pending = true;
-            // Defer graphics cleanup/recreation until destruction has unwound.
-            // Explorer must not restart monitoring or close the main window.
-            if (!g_shutting_down && IsWindow(g_main_hwnd))
-                PostMessageW(g_main_hwnd, WM_WATCHMAN_RECOVER_WIDGET, 0, 0);
-        }
-        return DefWindowProcW(hwnd, message, wParam, lParam);
-
+    case WM_NCDESTROY: {
+        const auto result = DefWindowProcW(hwnd, message, wParam, lParam);
+        PostQuitMessage(0);
+        return result;
+    }
     case WM_LBUTTONDBLCLK:
-        ShowMainPage(ActiveTab::Data);
-        break;
-
+    case WM_NCLBUTTONDBLCLK:
+        notify(WM_WATCHMAN_WIDGET_DATA);
+        return 0;
+    case WM_RBUTTONDOWN:
+    case WM_NCRBUTTONDOWN:
+        return 0;
     case WM_CONTEXTMENU:
-        if (g_main_hwnd) {
-            PostMessageW(g_main_hwnd, WM_WATCHMAN_WIDGET_MENU, 0, 0);
-        }
-        break;
-
+        notify(WM_WATCHMAN_WIDGET_MENU);
+        return 0;
     default:
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
-    return 0;
 }
 
 LRESULT CALLBACK FloatingMonitorWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -2497,7 +2660,8 @@ LRESULT CALLBACK FloatingMonitorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
     case WM_LBUTTONDBLCLK:
         drag_pending = false;
         if (GetCapture() == hwnd) ReleaseCapture();
-        if (g_renderer && !g_renderer->IsFloatingMonitorClickThrough()) ShowMainPage(ActiveTab::Data);
+        if (g_renderer && !g_renderer->IsFloatingMonitorClickThrough())
+            PostMessageW(g_main_hwnd, WM_WATCHMAN_WIDGET_DATA, 0, 0);
         return 0;
 
     case WM_MOUSEACTIVATE:

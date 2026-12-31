@@ -114,25 +114,23 @@ namespace UIStyle {
             palette.CardBackground = D2D1::ColorF(0xFFFFFF, 0.90f);
             palette.CardBorder = D2D1::ColorF(0x121212, 1.0f);
             palette.TextPrimary = D2D1::ColorF(0x000000, 1.0f);
-            // The source app uses #333 for muted copy. The previous lighter
-            // gray made Network diagnostics look faded against the surface.
-            palette.TextSecondary = D2D1::ColorF(0.20f, 0.20f, 0.20f, 1.0f);
-            palette.AccentDownload = D2D1::ColorF(0x3B82F6, 1.0f);
-            palette.AccentUpload = D2D1::ColorF(0xF97316, 1.0f);
-            palette.AccentSystem = D2D1::ColorF(0x10B981, 1.0f);
-            palette.ControlHover = D2D1::ColorF(0xFFFFFF, 0.40f);
+            palette.TextSecondary = D2D1::ColorF(0x57545E);
+            palette.AccentDownload = D2D1::ColorF(0x2767E9, 1.0f);
+            palette.AccentUpload = D2D1::ColorF(0xE26118, 1.0f);
+            palette.AccentSystem = D2D1::ColorF(0x089969, 1.0f);
+            palette.ControlHover = D2D1::ColorF(0x23172E, 0.06f);
             palette.ControlActive = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.10f);
-            palette.ActionBackground = D2D1::ColorF(0x3B82F6, 1.0f);
+            palette.ActionBackground = D2D1::ColorF(0x2458CE, 1.0f);
         } else { // Dark Mode (Default) or fallback for System before resolution
             palette.Background = D2D1::ColorF(0x000000, 1.0f);
-            palette.SidebarBackground = D2D1::ColorF(0x000000, 1.0f);
-            palette.CardBackground = D2D1::ColorF(0x101010, 1.0f);
+            palette.SidebarBackground = D2D1::ColorF(0x000000, 0.0f);
+            palette.CardBackground = D2D1::ColorF(0x161617, 1.0f);
             palette.CardBorder = D2D1::ColorF(0x383838, 1.0f);
             palette.TextPrimary = D2D1::ColorF(0xFFFFFF, 1.0f);
-            palette.TextSecondary = D2D1::ColorF(0xCCCCCC, 1.0f);
-            palette.AccentDownload = D2D1::ColorF(0x2699FF, 1.0f);
-            palette.AccentUpload = D2D1::ColorF(0xFF801A, 1.0f);
-            palette.AccentSystem = D2D1::ColorF(0x1AD966, 1.0f);
+            palette.TextSecondary = D2D1::ColorF(0xB8B8C0, 1.0f);
+            palette.AccentDownload = D2D1::ColorF(0x62ACFF, 1.0f);
+            palette.AccentUpload = D2D1::ColorF(0xFFA16B, 1.0f);
+            palette.AccentSystem = D2D1::ColorF(0x47DBA3, 1.0f);
             palette.ControlHover = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f);
             palette.ControlActive = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f);
             palette.ActionBackground = D2D1::ColorF(0x1D4ED8, 1.0f);

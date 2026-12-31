@@ -8,9 +8,10 @@ inline bool NetworkReady(const DashboardSnapshot& sample) {
     return sample.sample_sequence != 0 && std::isfinite(sample.download_speed_bps) && sample.download_speed_bps >= 0 &&
         std::isfinite(sample.upload_speed_bps) && sample.upload_speed_bps >= 0;
 }
-inline bool GpuReady(const DashboardSnapshot& sample) {
-    return sample.sample_sequence != 0 && sample.gpu_available && std::isfinite(sample.gpu_usage_percent) &&
-        sample.gpu_usage_percent >= 0 && sample.gpu_usage_percent <= 100;
+inline bool GpuReady(const DashboardSnapshot& sample, const std::wstring& id = {}) {
+    const auto& gpu = sample.gpu.Selected(id);
+    return sample.sample_sequence != 0 && gpu.available && std::isfinite(gpu.percent_used) &&
+        gpu.percent_used >= 0 && gpu.percent_used <= 100;
 }
 inline bool MemoryReady(const DashboardSnapshot& sample, uint64_t now) {
     return sample.ram_sample_available && sample.ram_total_bytes > 0 &&

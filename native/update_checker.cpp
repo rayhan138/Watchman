@@ -1,4 +1,7 @@
 #include "update_checker.h"
+#ifdef WATCHMAN_INSTALLED_TEST
+#include "version.h"
+#endif
 #include <windows.h>
 #include <winhttp.h>
 #include <array>
@@ -64,7 +67,15 @@ Result FetchRelease(const std::atomic<bool>& stopping, const std::optional<Versi
 } // namespace
 
 Result CheckOfficialRelease(const std::atomic<bool>& stopping) {
+#ifdef WATCHMAN_INSTALLED_TEST
+    // The PE's numeric fields omit the prerelease suffix. Compare against
+    // the last stable release, as the installed signed updater does, so that
+    // the final 2.0.3 can still be offered to users of 2.0.3-test.1.
+    constexpr Version baseline{WATCHMAN_VERSION_MAJOR, WATCHMAN_VERSION_MINOR, WATCHMAN_VERSION_PATCH, 0};
+    return FetchRelease(stopping, baseline, api_host, INTERNET_DEFAULT_HTTPS_PORT, api_path, true);
+#else
     return FetchRelease(stopping, WatchmanVersion::Current(), api_host, INTERNET_DEFAULT_HTTPS_PORT, api_path, true);
+#endif
 }
 #ifdef WATCHMAN_UPDATE_CHECKING_TESTING
 Result CheckLoopbackReleaseForTest(unsigned short port, const std::atomic<bool>& stopping) {

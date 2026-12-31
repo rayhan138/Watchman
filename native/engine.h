@@ -32,6 +32,10 @@ public:
     
     // Stops the background loop gracefully
     void Stop();
+    // Bounded by a monotonic deadline even while the UI timer is blocked.
+    // Builds without licensing leave the engine unrestricted.
+    void SetMonitoringSeconds(int64_t seconds);
+    bool MonitoringAllowed() const;
     bool IsReady() const { return services_ready_.load(std::memory_order_acquire); }
     std::wstring GetStartupError() const;
 
@@ -70,11 +74,15 @@ private:
     void WorkerMain();
     void RecordStartupFailure(const char* message, uint32_t error = ERROR_GEN_FAILURE);
     void EngineLoop();
+    void SuspendCollectors();
+    void ResumeCollectors();
+    void PublishPausedHistory();
     void FetchSnapshots(bool refresh_persistent_data);
     void FlushPendingTraffic();
     void RefreshAppTotals(const std::wstring& date);
 
     std::atomic<bool> is_running_{false};
+    std::atomic<uint64_t> monitoring_until_{UINT64_MAX};
     std::atomic<bool> services_ready_{false};
     InitializationHook before_initialize_;
     mutable std::mutex startup_mutex_;

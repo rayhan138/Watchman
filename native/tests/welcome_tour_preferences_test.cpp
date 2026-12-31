@@ -38,7 +38,7 @@ int main() {
             Check(ReadSeenVersion(key) == 0, "A malformed or differently typed value must not suppress onboarding");
         }
         Check(WriteSeenVersion(key, version) == ERROR_SUCCESS && ReadSeenVersion(key) == version,
-            "Skip/Get started marker must round-trip as a DWORD");
+            "Tour completion marker must round-trip as a DWORD");
         Tour next_launch;
         next_launch.LoadSeenVersion(ReadSeenVersion(key));
         Check(!next_launch.Offer(true), "Saved completion must suppress the next launch's automatic tour");

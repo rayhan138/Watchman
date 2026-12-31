@@ -36,6 +36,27 @@ int main() {
         Check(clock.Advance(50) > 0 && clock.Advance(50) == 0, "Duplicate paints must not advance time-based animation");
         Check(clock.Advance(5000) == 1, "A long hidden/resume gap must not replay stale gauge transitions");
         Check(std::isfinite(clock.Advance(1)), "Clock rollback must not produce invalid geometry");
+
+        WheelScroll scroll;
+        Check(scroll.ScrollBy(0, 64, 400, 100, true) == 0 && scroll.Active(),
+              "A wheel notch must start motion from the drawn position");
+        const float first = scroll.Advance(0, 400, 100);
+        Check(first > 0 && first < 64, "Start drawing motion on the first frame");
+        scroll.ScrollBy(first, 64, 400, 120, true);
+        Check(scroll.Advance(first, 400, 300) == 128 && !scroll.Active(),
+              "Fast notches must accumulate and finish without animation work");
+        scroll.ScrollBy(128, 64, 400, 400, true);
+        const float forward = scroll.Advance(128, 400, 436);
+        scroll.ScrollBy(forward, -64, 400, 436, true);
+        Check(scroll.Advance(forward, 400, 436) < forward,
+              "A reversed wheel must visibly reverse on the next paint");
+        Check(scroll.Advance(forward, 70, 800) == 70 && !scroll.Active(),
+              "Resizing must clamp scroll motion to the new content bounds");
+        scroll.ScrollBy(70, 64, 400, 900, true);
+        Check(scroll.ScrollBy(70, -16, 400, 924, false) == 54 && !scroll.Active(),
+              "Fine input and reduced motion must scroll immediately");
+        Check(scroll.ScrollBy(0, -64, 400, 1000, true) == 0 && !scroll.Active(),
+              "A notch past the top must leave the frame timer idle");
         WidgetFirstFrame widget;
         Check(widget.PreferGdi(100, true), "First widget paint must not initialize Direct3D");
         widget.GdiResult(100, true);

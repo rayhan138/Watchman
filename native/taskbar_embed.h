@@ -40,6 +40,7 @@ extern "C" {
 // In-process tests use only windows they own, never the real Explorer taskbar.
 void tm_use_taskbar_for_test(HWND taskbar);
 HWND tm_input_widget_for_test();
+bool tm_intercept_button_for_test(WPARAM message, POINT point, HWND (WINAPI *hitTest)(POINT));
 void tm_use_foreground_for_test(HWND foreground);
 void tm_fail_next_parent_for_test(DWORD error);
 void tm_fail_next_position_for_test(DWORD error, unsigned calls_before_failure = 0);

@@ -546,7 +546,7 @@ class FontMeasurement {
 public:
     FontMeasurement(IDWriteFactory* factory, IDWriteFontCollection* fonts,
                     const wchar_t* family, float size) : factory_(factory) {
-        Check(SUCCEEDED(factory_->CreateTextFormat(family, fonts, DWRITE_FONT_WEIGHT_BOLD,
+        Check(SUCCEEDED(factory_->CreateTextFormat(family, fonts, static_cast<DWRITE_FONT_WEIGHT>(default_font_weight),
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", format_.GetAddressOf())),
             "DirectWrite CreateTextFormat failed");
         Check(SUCCEEDED(format_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)),
@@ -574,19 +574,21 @@ public:
         try {
             dc_ = CreateCompatibleDC(nullptr);
             Check(dc_ != nullptr, "GDI measurement DC creation failed");
-            font_ = CreateFontW(-static_cast<int>(std::lround(size)), 0, 0, 0, FW_BOLD,
+            const wchar_t* gdi_family = _wcsicmp(family, UIStyle::FONT_MONO) == 0
+                ? gdi_font_family : family;
+            font_ = CreateFontW(-static_cast<int>(std::lround(size)), 0, 0, 0, default_font_weight,
                 FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family);
-            Check(font_ != nullptr, "GDI bold font creation failed");
+                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, gdi_family);
+            Check(font_ != nullptr, "GDI taskbar font creation failed");
             previous_ = SelectObject(dc_, font_);
             Check(previous_ != nullptr && previous_ != HGDI_ERROR, "GDI font selection failed");
             wchar_t actual_family[LF_FACESIZE]{};
             Check(GetTextFaceW(dc_, LF_FACESIZE, actual_family) > 0, "GDI selected font lookup failed");
-            Check(_wcsicmp(actual_family, family) == 0,
+            Check(_wcsicmp(actual_family, gdi_family) == 0,
                 "GDI silently substituted the requested installed font family");
             TEXTMETRICW metrics{};
             Check(GetTextMetricsW(dc_, &metrics) != FALSE, "GDI font metrics failed");
-            Check(metrics.tmWeight >= FW_BOLD, "GDI selected font is not bold");
+            Check(metrics.tmWeight == default_font_weight, "GDI must select the original Bold weight");
         } catch (...) {
             Release();
             throw;
@@ -626,7 +628,7 @@ void CheckMeasuredLayout(const Measure& measure, const wchar_t* backend, const w
     const auto require = [&](bool condition, const std::wstring& field, float measured, int available) {
         if (condition) return;
         ++failures;
-        std::wcerr << L"Font-fit failure: " << backend << L", " << family << L" Bold, dpi=" << dpi
+        std::wcerr << L"Font-fit failure: " << backend << L", " << family << L" requested Bold, dpi=" << dpi
             << L", thickness=" << thickness << L", vertical=" << vertical << L", edge=" << edge
             << L", mode=" << static_cast<int>(mode) << L", split=" << layout.split
             << L", font=" << layout.font_size;
@@ -735,7 +737,7 @@ void BundledAndFallbackFontFitting() {
         Check(SUCCEEDED(font_case.collection->FindFamilyName(family, &index, &exists)) && exists,
             "Required bundled/fallback font is absent; never skip bundled JetBrains Mono");
         ++families_tested;
-        std::wcout << L"Testing real font in DirectWrite and GDI: " << family << L" Bold\n";
+        std::wcout << L"Testing real font in DirectWrite and GDI: " << family << L" requested Bold\n";
         for (unsigned dpi : { 96u, 120u, 144u, 192u }) {
             for (int thickness : { 32, 40, 48, 64, 80, 120,
                      Scale(40, dpi) - 1, Scale(40, dpi), Scale(40, dpi) + 1,
@@ -776,7 +778,95 @@ void BundledAndFallbackFontFitting() {
         << "; intentional final numeric clipping cases: " << clipped_numbers << '\n';
     Check(failures == 0, "Supported taskbars have insufficient bold text widths; see backend/font/configuration diagnostics above");
 }
+void AppearanceFontFitting() {
+    ComPtr<IDWriteFactory> factory;
+    Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(factory.GetAddressOf()))), "Cannot create appearance font factory");
+    WatchmanFonts::Collection bundled;
+    Check(SUCCEEDED(bundled.Initialize(factory.Get())), "Cannot load embedded taskbar fonts");
+    WatchmanFonts::GdiRegistration registration;
+    Check(SUCCEEDED(registration.Initialize()), "Cannot register taskbar fonts for GDI");
+    ComPtr<IDWriteFontCollection> system_fonts;
+    Check(SUCCEEDED(factory->GetSystemFontCollection(system_fonts.GetAddressOf())), "Cannot read Windows fonts");
+    UINT32 bahnschrift_index = 0;
+    BOOL has_bahnschrift = FALSE;
+    Check(SUCCEEDED(system_fonts->FindFamilyName(bahnschrift_family, &bahnschrift_index, &has_bahnschrift)),
+        "Cannot look up Bahnschrift");
+    if (has_bahnschrift) {
+        ComPtr<IDWriteFontFamily> family;
+        ComPtr<IDWriteFont> light;
+        Check(SUCCEEDED(system_fonts->GetFontFamily(bahnschrift_index, family.GetAddressOf())) &&
+            SUCCEEDED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, light.GetAddressOf())) && light->GetWeight() == DWRITE_FONT_WEIGHT_LIGHT,
+            "Windows must select the actual Bahnschrift Light face");
+    } else {
+        std::cout << "Bahnschrift is unavailable on this Windows image; skipping its installed-font checks\n";
+    }
+    using TaskbarAppearance::Font;
+    for (Font font_choice : { Font::JetBrainsMono, Font::Bahnschrift }) {
+        const bool bahnschrift = font_choice == Font::Bahnschrift;
+        if (bahnschrift && !has_bahnschrift) continue;
+        for (unsigned dpi : {96u, 120u, 144u, 192u}) for (auto mode : Modes) {
+            const auto preferred = PreferredSize(mode, false, Scale(48, dpi), dpi, font_choice);
+            const auto layout = Get(preferred.width, preferred.height, mode, false, dpi, 0, font_choice);
+            const auto typography = GetTypography(font_choice, layout.font_size, dpi);
+            const auto weight = static_cast<DWRITE_FONT_WEIGHT>(typography.weight);
+            ComPtr<IDWriteTextFormat> format;
+            const HRESULT hr = bahnschrift
+                ? factory->CreateTextFormat(bahnschrift_family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL, typography.pixels, L"", format.GetAddressOf())
+                : bundled.CreateTextFormat(UIStyle::FONT_MONO, weight, typography.pixels, format.GetAddressOf());
+            Check(SUCCEEDED(hr), "Requested taskbar font format unavailable");
+            HDC dc = CreateCompatibleDC(nullptr);
+            Check(dc != nullptr, "Cannot create taskbar GDI DC");
+            HFONT font = CreateFontW(-static_cast<int>(std::round(typography.pixels)), 0, 0, 0,
+                typography.weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, typography.gdi_family);
+            Check(font != nullptr, "Cannot create taskbar GDI font");
+            HGDIOBJ old = SelectObject(dc, font);
+            Check(old && old != HGDI_ERROR, "Cannot select taskbar GDI font");
+            wchar_t actual_face[LF_FACESIZE]{};
+            TEXTMETRICW font_metrics{};
+            Check(GetTextFaceW(dc, LF_FACESIZE, actual_face) &&
+                wcscmp(actual_face, typography.gdi_family) == 0 &&
+                GetTextMetricsW(dc, &font_metrics) && font_metrics.tmWeight == typography.weight,
+                "GDI must select the exact taskbar face and weight");
+            for (const auto* label : {L"CPU", L"MEM", L"100%"}) {
+                if (!layout.show_system) continue;
+                const auto& rect = wcscmp(label, L"100%") == 0 ? layout.memory_value : layout.memory_label;
+                const int available = rect.right - rect.left;
+                ComPtr<IDWriteTextLayout> shaped;
+                Check(SUCCEEDED(factory->CreateTextLayout(label, static_cast<UINT32>(wcslen(label)), format.Get(), 1000, 1000, shaped.GetAddressOf())), "Cannot shape appearance text");
+                DWRITE_TEXT_METRICS metrics{};
+                Check(SUCCEEDED(shaped->GetMetrics(&metrics)) && metrics.widthIncludingTrailingWhitespace <= available, "DirectWrite taskbar system label or value clipped");
+                SIZE extent{};
+                Check(GetTextExtentPoint32W(dc, label, static_cast<int>(wcslen(label)), &extent) && extent.cx <= available, "GDI taskbar system label or value clipped");
+            }
+            SelectObject(dc, old); DeleteObject(font); DeleteDC(dc);
+        }
+    }
+}
 #endif
+
+void CompactFontSpacing() {
+    for (unsigned dpi : {96u, 120u, 144u, 192u}) {
+        for (auto mode : Modes) {
+            const auto mono = PreferredSize(mode, false, Scale(48, dpi), dpi);
+            const auto light = PreferredSize(mode, false, Scale(48, dpi), dpi, TaskbarAppearance::Font::Bahnschrift);
+            Check(light.width == (mode == TaskbarWidgetMode::System ? Scale(68, dpi) : mono.width) && mono.height == light.height,
+                "Changing the taskbar font must preserve the compact tray footprint");
+            const auto original = Get(mono.width, mono.height, mode, false, dpi);
+            const auto alternate = Get(light.width, light.height, mode, false, dpi, 0, TaskbarAppearance::Font::Bahnschrift);
+            Check(original.upload_arrow.left == alternate.upload_arrow.left &&
+                std::abs((mono.width - original.memory_value.right) - (light.width - alternate.memory_value.right)) <= 1,
+                "Keep the original arrow and tray-side padding");
+            if (mode == TaskbarWidgetMode::All)
+                Check(alternate.upload_unit.right < alternate.cpu_label.left, "Speed and system fields must stay separate");
+            const auto vertical = PreferredSize(mode, true, Scale(48, dpi), dpi, TaskbarAppearance::Font::Bahnschrift);
+            Check(Get(vertical.width, vertical.height, mode, true, dpi, 2, TaskbarAppearance::Font::Bahnschrift).split,
+                "Tall Bahnschrift readings need separate rows on narrow side taskbars");
+        }
+    }
+}
 
 void ConstrainedWindows() {
     for (unsigned dpi : { 0u, 96u, 120u, 144u, 192u }) {
@@ -832,10 +922,12 @@ int main() {
         ModeVerticalGeometry();
         MeasuredRowCentering();
         ConstrainedWindows();
+        CompactFontSpacing();
         RateFitting();
         SystemPairCentering();
 #ifdef _WIN32
         BundledAndFallbackFontFitting();
+        AppearanceFontFitting();
 #endif
         std::cout << "Taskbar widget layout tests passed\n";
         return 0;
