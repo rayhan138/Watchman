@@ -30,7 +30,7 @@ if ($LASTEXITCODE -eq 0) { throw 'Corrupted installer passed verification' }
 Get-FileHash $setup | Format-List
 # NSIS /D must be last and unquoted even with spaces. Keep machine installs ACL-protected.
 $argsLine = if ($NonDefaultPath) { "/S /D=$env:ProgramFiles\Watchman Acceptance" } else { '/S' }
-$p = Start-Process $setup -ArgumentList $argsLine -Wait -PassThru
+$p = Start-Process $setup -WindowStyle Hidden -ArgumentList $argsLine -Wait -PassThru
 if ($p.ExitCode -ne 0) { throw "v1.0.5 install failed: $($p.ExitCode)" }
 $entries = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' |

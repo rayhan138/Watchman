@@ -2,14 +2,14 @@
 # Verify the real bundle without running it. Exercise a recompiled copy of
 # its NSIS script with the registry and install target redirected to fixtures.
 [CmdletBinding()]
-param([string]$StableReleaseFolder, [switch]$UsePublishedBaseline)
+param([string]$StableReleaseFolder, [switch]$UsePublishedBaseline, [switch]$IncludeOlderReleases)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $stage = (Resolve-Path "$PSScriptRoot/../builds/staged").Path
 $tauri = (Resolve-Path "$PSScriptRoot/../src-tauri").Path
 $render = Join-Path $tauri 'target/release/nsis/x64'
 $version = (Get-Content "$tauri/native-package.json" -Raw | ConvertFrom-Json).version
-if ($version -cne '2.0.3-rc.1') { throw 'This test is for the release candidate' }
+if ($version -cne '2.0.3') { throw 'Expected stable Watchman 2.0.3' }
 $native = (Resolve-Path "$PSScriptRoot/../builds/native").Path
 $setup = Join-Path $stage "Watchman_$($version)_x64-setup.exe"
 $installed = Join-Path $env:ProgramFiles 'Watchman'
@@ -33,9 +33,9 @@ if ($UsePublishedBaseline) {
     }
 } else {
     $entry = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Watchman'
-    $supported = @('2.0.2') + @(1..16 | ForEach-Object { "2.0.3-test.$_" })
+    $supported = @('2.0.2','2.0.3-rc.1') + @(1..16 | ForEach-Object { "2.0.3-test.$_" })
     if ($entry.DisplayVersion -notin $supported -or $entry.InstallLocation -ne ('"' + $installed + '"')) {
-        throw 'Expected a default 2.0.2 or test.1 through test.16 installation. Use -UsePublishedBaseline on a clean PC.'
+        throw 'Expected a default 2.0.2, 2.0.3-rc.1 or test.1 through test.16 installation. Use -UsePublishedBaseline on a clean PC.'
     }
 }
 if ($StableReleaseFolder) {
@@ -113,7 +113,7 @@ try {
     if ($uninstall.GetValue('DisplayVersion') -ne $version -or
         $publisher.GetValue('') -ne $app -or !(Test-Path "$app\uninstall.exe") -or
         (Get-FileHash "$app/watchman.exe").Hash -ne (Get-FileHash "$temp/payload/watchman.exe").Hash) {
-        throw 'Clean installation failed to register the candidate'
+        throw 'Clean installation failed to register Watchman 2.0.3'
     }
     $publisher.DeleteValue('')
     $legacy.SetValue('', $app)
@@ -125,12 +125,14 @@ try {
     }
     $uninstall.SetValue('Publisher', 'Noman Dhoni')
     $uninstall.SetValue('DisplayVersion', '2.0.1')
+    Test-FixtureSetup 'File and registry version mismatch' 10
+    $uninstall.SetValue('DisplayVersion', '2.0.4')
     # The clean fixture already supplied a matching uninstaller and verifier.
     $files = if ($UsePublishedBaseline) { 'watchman.exe' } else { 'watchman.exe','uninstall.exe','watchman-verify-release.exe' }
     foreach ($name in $files) {
         Copy-Item -LiteralPath "$installed/$name" -Destination $app -Force
     }
-    Test-FixtureSetup 'Unexpected baseline' 10
+    Test-FixtureSetup 'Downgrade refused' 10
     $uninstall.SetValue('DisplayVersion', '2.0.3')
     Test-FixtureSetup 'Stable release protected' 10
     $uninstall.SetValue('DisplayVersion', $entry.DisplayVersion)
@@ -173,6 +175,47 @@ try {
         }
     }
     if ((Get-FileHash "$installed/watchman.exe").Hash -ne $original) { throw 'Baseline changed during test' }
+    # Test real historical payloads without starting old programs. The fixture
+    # only writes under its own folder and volatile registry key.
+    if ($IncludeOlderReleases) {
+        $classic = $fixture.CreateSubKey('blinkeye\Watchman', $true, [Microsoft.Win32.RegistryOptions]::Volatile)
+        try {
+            foreach ($older in '1.0.5','2.0.0','2.0.1') {
+                $archive = "Watchman_$($older)_x64-setup.exe"
+                $source = "https://github.com/rayhan138/Watchman/releases/download/v$older/$archive"
+                $old = "$temp/$archive"
+                Invoke-WebRequest $source -OutFile $old
+                Invoke-WebRequest "$source.sig" -OutFile "$old.sig"
+                [IO.File]::WriteAllBytes("$old.minisig", [Convert]::FromBase64String((Get-Content "$old.sig" -Raw)))
+                & "$tauri/watchman-verify-release.exe" $old "$old.minisig"
+                & "$env:ProgramFiles/7-Zip/7z.exe" e $old "-o$temp/$older" -y watchman.exe | Out-Null
+                $exe = Get-Item "$temp/$older/watchman.exe"
+                if ($exe.VersionInfo.ProductVersion -cne $older) { throw 'Wrong old payload version' }
+                $custom = Join-Path $temp "Custom Watchman $older"
+                New-Item -Path $custom -ItemType Directory | Out-Null
+                Copy-Item $exe.FullName "$custom/watchman.exe"
+                Copy-Item "$app/uninstall.exe" $custom
+                $publisher.DeleteValue('')
+                if ($older -eq '2.0.1') {
+                    $uninstall.SetValue('Publisher','Noman Dhoni')
+                    $legacy.SetValue('', $custom)
+                } else {
+                    $uninstall.SetValue('Publisher','blinkeye')
+                    $classic.SetValue('', $custom)
+                }
+                $uninstall.SetValue('DisplayVersion',$older)
+                $uninstall.SetValue('InstallLocation',('"' + $custom + '"'))
+                $uninstall.SetValue('UninstallString',('"' + $custom + '\uninstall.exe"'))
+                Test-FixtureSetup "Custom location upgrade from $older" 0
+                if ($uninstall.GetValue('DisplayVersion') -ne $version -or $publisher.GetValue('') -ne $custom -or
+                    $uninstall.GetValue('Publisher') -cne 'Dhoni Labs' -or
+                    (Get-FileHash "$custom/watchman.exe").Hash -ne (Get-FileHash "$temp/payload/watchman.exe").Hash) {
+                    throw "Upgrade from $older did not preserve the custom location"
+                }
+                $classic.DeleteValue('', $false)
+            }
+        } finally { $classic.Dispose() }
+    }
     Write-Output 'Verified the installer payload, a single registration, the same path and an unchanged baseline.'
 } finally {
     if ($legacy) { $legacy.Dispose() }

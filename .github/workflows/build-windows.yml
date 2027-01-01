@@ -1,31 +1,50 @@
-name: Native Windows candidate
+name: Build and test Watchman 2.0.3 for Windows
 on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+
 permissions:
   contents: read
+
 jobs:
   native:
     runs-on: windows-2022
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-        with: {persist-credentials: false}
-      - name: Build, test and package x64 C++ application
-        run: ./migration/Build-Native.ps1
-      - name: Check candidate installer against the signed 2.0.2 baseline
-        if: hashFiles('builds/staged/Watchman_2.0.3-rc.1_x64-setup.exe') != ''
-        run: ./migration/Test-ReleaseCandidate.ps1 -UsePublishedBaseline
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: unsigned-native-candidate
-          path: builds/staged/*.exe
+          persist-credentials: false
+      - name: Build and test the x64 app and package the installer
+        shell: pwsh
+        run: ./migration/Build-Native.ps1
+      - name: Verify setup and isolated upgrades with the published Windows installers
+        shell: pwsh
+        run: ./migration/Test-ReleaseCandidate.ps1 -UsePublishedBaseline -IncludeOlderReleases
+      - name: Install the real bundle and test first launch and profile recovery
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = "$env:ProgramFiles\Watchman\watchman.exe"
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (Test-Path (Split-Path $app))) {
+            throw 'Requires a fresh GitHub-hosted Windows runner'
+          }
+          $setup = Resolve-Path 'builds/staged/Watchman_2.0.3_x64-setup.exe'
+          $install = Start-Process -FilePath $setup.Path -ArgumentList '/S' -WindowStyle Hidden -PassThru
+          if (!$install.WaitForExit(90000) -or $install.ExitCode -ne 0) {
+            throw "Clean setup failed or timed out (exit $($install.ExitCode))"
+          }
+          if ((Get-FileHash $app).Hash -cne (Get-Content 'builds/staged/Watchman.exe.sha256' -Raw).Trim()) {
+            throw 'The installed program differs from the tested executable'
+          }
+          python ./migration/test_history_policy.py $app
+      - name: Save the tested installer and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Watchman-2.0.3-windows-x64
+          path: |
+            builds/staged/Watchman_2.0.3_x64-setup.exe
+            builds/staged/Watchman_2.0.3_x64-setup.exe.sha256
+            builds/staged/Watchman.exe.sha256
           if-no-files-found: error
-      - name: Install genuine signed v1.0.5
-        if: hashFiles('builds/staged/Watchman_2.0.3-rc.1_x64-setup.exe') == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ./migration/Test-LegacyInstall.ps1
-      - name: Exercise native upgrade
-        if: hashFiles('builds/staged/Watchman_2.0.3-rc.1_x64-setup.exe') == ''
-        run: ./migration/Test-Upgrade.ps1

@@ -1,13 +1,14 @@
 # Runs on a disposable VM; TLS certificate is only for localhost, NOT an updater signing key.
 param(
-    [ValidateSet('1.0.5','2.0.0','2.0.1')][string]$CurrentVersion = '1.0.5',
+    [ValidateSet('1.0.5','2.0.0','2.0.1','2.0.2')][string]$CurrentVersion = '1.0.5',
     [string]$ProbePath = 'builds/native/Release/WatchmanUpdateProtocolProbe.exe',
     [string]$UpgradeScript = 'migration/Test-Upgrade.ps1',
-    [ValidateSet('2.0.0','2.0.1')][string]$UpgradeBaselineVersion
+    [ValidateSet('2.0.0','2.0.1','2.0.2')][string]$UpgradeBaselineVersion
 )
 trap { Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; exit 1 }
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Use a disposable GitHub-hosted Windows runner for signed installation tests.' }
 $version = (Get-Content src-tauri/native-package.json -Raw | ConvertFrom-Json).version
 $dir = New-Item "$env:RUNNER_TEMP/watchman-staging" -ItemType Directory
 $latest = New-Item "$dir/releases/latest/download" -ItemType Directory -Force
@@ -29,7 +30,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout $key -out $cert -days 1 -subj 
 # CurrentUser Root import can open an unattended trust-confirmation dialog.
 # This VM is disposable; use the local-machine store and remove this certificate in finally.
 certutil -f -addstore Root $cert
-$server = Start-Process python -ArgumentList @('migration/staging_server.py', $dir, $cert, $key) -PassThru
+$server = Start-Process python -WindowStyle Hidden -ArgumentList @('migration/staging_server.py', $dir, $cert, $key) -PassThru
 try {
     $probe = $ProbePath
     Copy-Item migration/verify/target/release/watchman-verify-release.exe (Split-Path $probe) -Force

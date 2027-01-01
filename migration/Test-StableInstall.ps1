@@ -29,7 +29,7 @@ Get-FileHash $setup | Format-List
 # Match the existing v1 baseline fixture: a custom path with spaces exposes path regressions.
 $installPath = "$env:ProgramFiles\Watchman Acceptance"
 $argsLine = if ($NonDefaultPath) { "/S /D=$installPath" } else { '/S' }
-$p = Start-Process $setup -ArgumentList $argsLine -Wait -PassThru
+$p = Start-Process $setup -WindowStyle Hidden -ArgumentList $argsLine -Wait -PassThru
 if ($p.ExitCode -ne 0) { throw "v2.0.0 install failed: $($p.ExitCode)" }
 $entries = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' |

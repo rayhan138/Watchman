@@ -1,5 +1,7 @@
 // Redirect this process's settings and history before running migration.
 #include "legacy_migration.h"
+#include "profile_commit.h"
+#include "scoped_handle.h"
 #include "storage.h"
 #ifdef WATCHMAN_PRODUCTION
 #include "license_activation.h"
@@ -10,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 namespace fs = std::filesystem;
@@ -49,6 +52,51 @@ struct Fixture {
         if (!folder.empty()) fs::remove_all(folder, ignored);
     }
 };
+
+void CheckFolderLocks(const fs::path& root) {
+    const auto stage = root / L"Watchman.Migrating-test";
+    const auto target = root / L"Watchman.Native";
+    auto lock = [&] {
+        Watchman::ScopedHandle reader(CreateFileW(stage.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+        Require(reader.IsValid(), "Could not hold a real Windows directory lock");
+        return reader;
+    };
+    fs::create_directory(stage);
+    std::ofstream(stage / "marker") << "ready";
+    auto reader = lock();
+    unsigned waits = 0;
+    Watchman::CommitProfileDirectory(stage, target, [&](DWORD) {
+        ++waits;
+        reader.Close(); // Release the lock only after Windows rejected the first move.
+    });
+    Require(waits > 0 && !fs::exists(stage) && fs::is_regular_file(target / "marker"),
+            "Temporary directory lock did not recover");
+
+    fs::create_directory(stage);
+    std::ofstream(stage / "second") << "preserve";
+    auto expectFailure = [&](const fs::path& destination) {
+        waits = 0;
+        try {
+            Watchman::CommitProfileDirectory(stage, destination, [&](DWORD) {
+                Require(++waits <= 5, "Unbounded directory retries");
+            });
+        } catch (const fs::filesystem_error&) {
+            Require(fs::is_regular_file(stage / "second"), "Failed move lost staged files");
+            return;
+        }
+        throw std::runtime_error("Unexpected profile replacement or locked move");
+    };
+    reader = lock();
+    expectFailure(root / "blocked");
+    Require(waits == 5 && !fs::exists(root / "blocked"), "Permanent lock was not bounded");
+    reader.Close();
+    expectFailure(target);
+    Require(!waits && fs::is_regular_file(target / "marker") && !fs::exists(target / "second"),
+            "Existing destination changed or retried");
+    std::cout << "Temporary lock, permanent lock and existing profile checks passed.\n";
+}
 
 DWORD Setting(const wchar_t* name) {
     DWORD data = 0, bytes = sizeof(data);
@@ -103,9 +151,13 @@ void CheckSavedActivation() {
 #endif
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     Fixture test;
     test.Start();
+    if (argc == 2 && std::string_view(argv[1]) == "--folder-lock") {
+        CheckFolderLocks(test.folder);
+        return 0;
+    }
 #ifdef WATCHMAN_PRODUCTION
     CheckSavedActivation();
 #endif

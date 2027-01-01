@@ -6,8 +6,8 @@ namespace WatchmanUpdates::Presentation {
 inline constexpr float footer_font_size = 9.0f;
 inline constexpr wchar_t footer_text[] = L"Update available  \u00b7  Download now";
 inline constexpr wchar_t footer_short_text[] = L"Update  \u00b7  Download now";
-#ifdef WATCHMAN_INSTALLED_TEST
-inline constexpr wchar_t body_text[] = L"Confirm the update to replace this test build with the signed release. Watchman will restart.";
+#ifdef WATCHMAN_INSTALLED
+inline constexpr wchar_t body_text[] = L"Confirm to install the verified update. Watchman will restart.";
 #else
 inline constexpr wchar_t body_text[] = L"Get the latest Watchman from the official release page.\nNothing is installed automatically.";
 #endif

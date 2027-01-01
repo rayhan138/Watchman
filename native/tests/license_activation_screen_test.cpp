@@ -101,11 +101,11 @@ int main() {
     CHECK(screen.CanBuy() && screen.CheckoutAddress()==L"https://" WATCHMAN_HOST L"/v1/checkout?cents=499");
     CHECK(screen.Content().actions[1].action==Action::Buy);
 #ifdef WATCHMAN_CHECKOUT_REHEARSAL
-    CHECK(screen.Content().actions[1].label == L"Test checkout  ·  $4.99");
+    CHECK(screen.Content().actions[1].label == L"Test checkout  \u00B7  $4.99");
     CHECK(screen.CheckoutAddress() == L"https://watchman-staging.rayhankhan138.workers.dev/v1/checkout?cents=499");
     CHECK(std::wstring(WATCHMAN_PROFILE).find(L"CheckoutRehearsal16") != std::wstring::npos);
 #elif defined(WATCHMAN_PRODUCTION)
-    CHECK(screen.Content().actions[1].label == L"Buy Premium  ·  $4.99");
+    CHECK(screen.Content().actions[1].label == L"Buy Premium  \u00B7  $4.99");
     CHECK(screen.CheckoutAddress() == L"https://watchman-production.rayhankhan138.workers.dev/v1/checkout?cents=499");
     CHECK(std::wstring(WATCHMAN_PROFILE) == L"Software\\Dhoni Labs\\Watchman\\ActivationProduction");
 #endif

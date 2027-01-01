@@ -20,6 +20,19 @@ def hashes(directory):
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in directory.iterdir() if p.is_file()}
 
 
+def fresh_install(root):
+    root.mkdir()
+    active = root / 'Watchman.Native'
+    migrate(root)
+    assert (active / 'migration-v2.complete').is_file()
+    assert (active / 'watchman.db').is_file()
+    assert not list(root.glob('Watchman.Migrating-*'))
+    before = hashes(active)
+    migrate(root)
+    assert hashes(active) == before and not list(root.glob('Watchman.Migrating-*'))
+    print('Fresh profile created and reopened without repeating migration.')
+
+
 def profile(root):
     old = root / 'Watchman'
     old.mkdir(parents=True)
@@ -91,6 +104,7 @@ def damaged(root, name, data):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        fresh_install(root / 'fresh')
         old_native(root / 'native-history')
         json_only(root / 'json-only')
         damaged(root / 'truncated', 'watchman.db', b'')

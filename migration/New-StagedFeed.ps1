@@ -16,11 +16,7 @@ try {
 } finally {
     Remove-Item -LiteralPath $temp
 }
-$notes = if ($version -ceq '2.0.2') {
-    'Watchman 2.0.2 improves current-user startup registration and history-profile recovery handling.'
-} else {
-    "Watchman $version publisher and metadata update."
-}
+$notes = 'Watchman 2.0.3 introduces a 30-day trial, Premium licensing, refreshed widgets and an updated dashboard. Your settings and usage history carry over.'
 $feed = [ordered]@{
     version = $version
     notes = $notes

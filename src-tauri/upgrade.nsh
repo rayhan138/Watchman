@@ -1,114 +1,140 @@
-; Private upgrade for the existing machine-wide native installation only.
-; Called before showing the wizard and again immediately before copying.
+; Validate the machine registration before the wizard and again before copying.
 !define WATCHMAN_OLD_KEY "Software\Noman Dhoni\Watchman"
-!macro WATCHMAN_TEST_GUARD
+!define WATCHMAN_LEGACY_KEY "Software\blinkeye\Watchman"
+Var WatchmanWait
+Var WatchmanPriorVersion
+!macro WATCHMAN_INSTALL_GUARD
 Function CheckWatchmanTarget
   StrCpy $INSTDIR "$PROGRAMFILES64\Watchman"
-  StrCpy $UpdateMode 1
-  StrCpy $NoShortcutMode 1
-  ; The existing publisher must match its own install key. Never take
-  ; over a conflicting path registered under the new publisher.
+  StrCpy $WatchmanWait 0
+  StrCpy $WatchmanPriorVersion ""
+  ; An updater may still be flushing history just after launching setup.
+  ; Wait only on an update. Never kill a monitor to get the files unlocked.
+  ${If} $PassiveMode == 1
+  ${AndIf} $UpdateMode == 1
+    StrCpy $WatchmanWait 40
+  ${EndIf}
   ReadRegStr $1 SHCTX "${UNINSTKEY}" "Publisher"
   ReadRegStr $2 SHCTX "${MANUPRODUCTKEY}" ""
-!ifdef WATCHMAN_ACTIVATION_SETUP
-  ; Permit a new install only if there is no installed app or competing location.
-  ; A leftover publisher path is harmless when it matches the fixed target.
+  ReadRegStr $5 SHCTX "${WATCHMAN_OLD_KEY}" ""
+  ReadRegStr $6 SHCTX "${WATCHMAN_LEGACY_KEY}" ""
   ${If} $1 == ""
-    ${If} $2 != ""
-      StrCmp $2 "$INSTDIR" 0 wrong_target
-    ${EndIf}
     ReadRegStr $3 SHCTX "${UNINSTKEY}" "DisplayVersion"
     StrCmp $3 "" 0 wrong_target
     ReadRegStr $3 SHCTX "${UNINSTKEY}" "UninstallString"
     StrCmp $3 "" 0 wrong_target
-    ReadRegStr $3 SHCTX "${WATCHMAN_OLD_KEY}" ""
-    ${If} $3 != ""
-      StrCmp $3 "$INSTDIR" 0 wrong_target
-    ${EndIf}
-    ReadRegStr $3 SHCTX "Software\blinkeye\Watchman" ""
-    ${If} $3 != ""
-      StrCmp $3 "$INSTDIR" 0 wrong_target
-    ${EndIf}
     ReadRegStr $3 HKCU "${UNINSTKEY}" "DisplayName"
     StrCmp $3 "" 0 wrong_target
+    StrCmp $2 "" +2
+    StrCmp $2 "$INSTDIR" 0 wrong_target
+    StrCmp $5 "" +2
+    StrCmp $5 "$INSTDIR" 0 wrong_target
+    StrCmp $6 "" +2
+    StrCmp $6 "$INSTDIR" 0 wrong_target
     IfFileExists "$INSTDIR\*.*" wrong_target 0
     StrCpy $UpdateMode 0
     StrCpy $NoShortcutMode 0
     Goto check_running
   ${EndIf}
-!endif
+
+  ; Ignore /D. Only reuse a registered location when the publisher, ARP
+  ; entry, uninstaller and installed binary agree, including custom paths.
+  StrCpy $UpdateMode 1
+  StrCpy $NoShortcutMode 1
   ${If} $1 == "Noman Dhoni"
-    ReadRegStr $1 SHCTX "${WATCHMAN_OLD_KEY}" ""
-    StrCmp $1 "$INSTDIR" 0 wrong_target
-    ${If} $2 != ""
-      StrCmp $2 "$INSTDIR" 0 wrong_target
-    ${EndIf}
+    StrCpy $4 $5
   ${ElseIf} $1 == "${MANUFACTURER}"
-    StrCmp $2 "$INSTDIR" 0 wrong_target
+    StrCpy $4 $2
+  ${ElseIf} $1 == "blinkeye"
+    StrCpy $4 $6
   ${Else}
     Goto wrong_target
   ${EndIf}
-  ReadRegStr $1 SHCTX "${UNINSTKEY}" "InstallLocation"
-  StrCmp $1 '$\"$INSTDIR$\"' 0 wrong_target
-  ReadRegStr $1 SHCTX "${UNINSTKEY}" "UninstallString"
-  StrCmp $1 '$\"$INSTDIR\uninstall.exe$\"' 0 wrong_target
-  ReadRegStr $1 SHCTX "${UNINSTKEY}" "DisplayVersion"
-  ; Check the exact prerelease suffix too. These test releases share the same
-  ; Windows file numbers, as will the eventual final 2.0.3.
-  ${If} $1 == "2.0.2"
+  StrCmp $4 "" wrong_target
+  StrCpy $3 $4 2 1
+  StrCmp $3 ":\" 0 wrong_target
+  StrLen $3 $4
+  IntCmp $3 3 wrong_target wrong_target 0
+  GetFullPathName $INSTDIR "$4"
+  StrCmp $4 "$INSTDIR" 0 wrong_target
+  StrCmp $2 "" +2
+  StrCmp $2 "$INSTDIR" 0 wrong_target
+  StrCmp $5 "" +2
+  StrCmp $5 "$INSTDIR" 0 wrong_target
+  StrCmp $6 "" +2
+  StrCmp $6 "$INSTDIR" 0 wrong_target
+  ReadRegStr $3 SHCTX "${UNINSTKEY}" "InstallLocation"
+  StrCmp $3 '$\"$INSTDIR$\"' 0 wrong_target
+  ReadRegStr $3 SHCTX "${UNINSTKEY}" "UninstallString"
+  StrCmp $3 '$\"$INSTDIR\uninstall.exe$\"' 0 wrong_target
+  ReadRegStr $3 SHCTX "${UNINSTKEY}" "MainBinaryName"
+  StrCmp $3 "${MAINBINARYNAME}.exe" 0 wrong_target
+  IfFileExists "$INSTDIR\uninstall.exe" 0 wrong_target
+  ReadRegStr $WatchmanPriorVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+  StrCpy $8 0x00020000
+  ${If} $WatchmanPriorVersion == "1.0.5"
+    StrCmp $1 "blinkeye" 0 wrong_target
+    StrCpy $8 0x00010000
+    StrCpy $3 0x00050000
+  ${ElseIf} $WatchmanPriorVersion == "2.0.0"
+    StrCmp $1 "blinkeye" 0 wrong_target
+    StrCpy $3 0
+  ${ElseIf} $WatchmanPriorVersion == "2.0.1"
+    StrCmp $1 "Noman Dhoni" 0 wrong_target
+    StrCpy $3 0x00010000
+  ${ElseIf} $WatchmanPriorVersion == "2.0.2"
+    StrCmp $1 "blinkeye" wrong_target
     StrCpy $3 0x00020000
-  ${ElseIf} $1 == "2.0.3-test.1"
-  ${OrIf} $1 == "2.0.3-test.2"
-  ${OrIf} $1 == "2.0.3-test.3"
-  ${OrIf} $1 == "2.0.3-test.4"
-  ${OrIf} $1 == "2.0.3-test.5"
-  ${OrIf} $1 == "2.0.3-test.6"
-  ${OrIf} $1 == "2.0.3-test.7"
-  ${OrIf} $1 == "2.0.3-test.8"
-!ifdef WATCHMAN_ACTIVATION_SETUP
-  ${OrIf} $1 == "2.0.3-test.9"
-  ${OrIf} $1 == "2.0.3-test.10"
-  ${OrIf} $1 == "2.0.3-test.11"
-  ${OrIf} $1 == "2.0.3-test.12"
-  ${OrIf} $1 == "2.0.3-test.13"
-  ${OrIf} $1 == "2.0.3-test.14"
-  ${OrIf} $1 == "2.0.3-test.15"
-  ${OrIf} $1 == "2.0.3-test.16"
-!endif
+  ${ElseIf} $WatchmanPriorVersion == "2.0.3-rc.1"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.1"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.2"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.3"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.4"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.5"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.6"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.7"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.8"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.9"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.10"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.11"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.12"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.13"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.14"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.15"
+  ${OrIf} $WatchmanPriorVersion == "2.0.3-test.16"
+    StrCmp $1 "blinkeye" wrong_target
     StrCpy $3 0x00030000
   ${Else}
     Goto wrong_target
   ${EndIf}
-  ReadRegStr $1 SHCTX "${UNINSTKEY}" "MainBinaryName"
-  StrCmp $1 "${MAINBINARYNAME}.exe" 0 wrong_target
-  IfFileExists "$INSTDIR\uninstall.exe" 0 wrong_target
   ClearErrors
   GetDLLVersion "$INSTDIR\watchman.exe" $1 $2
   IfErrors wrong_target
-  IntCmp $1 0x00020000 0 wrong_target wrong_target
+  IntCmp $1 $8 0 wrong_target wrong_target
   IntCmp $2 $3 0 wrong_target wrong_target
 
-  ; A portable copy shares the same window class and profile. Do not kill
-  ; either process or write files while its engine could be flushing history.
 check_running:
   FindWindow $1 "WatchmanWindowClass"
-  StrCmp $1 0 0 still_running
+  StrCmp $1 0 0 wait_for_exit
   nsis_tauri_utils::FindProcess "watchman.exe"
   Pop $1
-  StrCmp $1 0 still_running
+  ; The process plugin returns zero when it finds a matching executable.
+  StrCmp $1 0 wait_for_exit
   StrCpy $R0 1
   Return
 
+wait_for_exit:
+  IntCmp $WatchmanWait 0 still_running still_running 0
+  IntOp $WatchmanWait $WatchmanWait - 1
+  Sleep 250
+  Goto check_running
+
 wrong_target:
-!ifdef WATCHMAN_ACTIVATION_SETUP
-  MessageBox MB_OK|MB_ICONSTOP "Watchman found a conflicting installation. Check the installation folder and Installed apps. No files were replaced." /SD IDOK
-!else
-  MessageBox MB_OK|MB_ICONSTOP "This test requires Watchman 2.0.2 or 2.0.3-test.1 through 2.0.3-test.8 in $PROGRAMFILES64\Watchman. Setup stopped without installing another copy." /SD IDOK
-!endif
+  MessageBox MB_OK|MB_ICONSTOP "Watchman found an unsupported version or conflicting installation. Check Installed apps and the installation folder. No files were replaced." /SD IDOK
   SetErrorLevel 10
   Abort
 still_running:
-  MessageBox MB_OK|MB_ICONINFORMATION "Exit Watchman from its system tray menu, including any portable test build. Wait for it to finish saving, then run this update again." /SD IDOK
+  MessageBox MB_OK|MB_ICONINFORMATION "Exit Watchman from its system tray menu. Wait for it to finish saving, then run this update again." /SD IDOK
   SetErrorLevel 11
   Abort
 FunctionEnd
@@ -121,6 +147,40 @@ FunctionEnd
 ; Remove only the matching legacy path after both replacement entries
 ; have been written. Retain all other values and other products.
 !macro NSIS_HOOK_POSTINSTALL
+  ; Replace only the known v1 helper files during migration.
+  ${If} $WatchmanPriorVersion == "1.0.5"
+  Delete "$INSTDIR\scripts\temperature_probe.ps1"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\Aga.Controls.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\BlackSharp.Core.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\DiskInfoToolkit.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\HidSharp.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\LibreHardwareMonitorLib.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\Microsoft.Bcl.AsyncInterfaces.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\Microsoft.Bcl.HashCode.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\Microsoft.Win32.TaskScheduler.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\OxyPlot.WindowsForms.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\OxyPlot.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\RAMSPDToolkit-NDD.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Buffers.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.CodeDom.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Collections.Immutable.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Formats.Nrbf.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.IO.Pipelines.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Memory.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Numerics.Vectors.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Reflection.Metadata.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Resources.Extensions.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Runtime.CompilerServices.Unsafe.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Security.AccessControl.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Security.Principal.Windows.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Text.Encodings.Web.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Text.Json.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Threading.AccessControl.dll"
+  Delete "$INSTDIR\vendor\libre-hardware-monitor\System.Threading.Tasks.Extensions.dll"
+  RMDir "$INSTDIR\scripts"
+  RMDir "$INSTDIR\vendor\libre-hardware-monitor"
+  RMDir "$INSTDIR\vendor"
+  ${EndIf}
   ReadRegStr $1 SHCTX "${MANUPRODUCTKEY}" ""
   ReadRegStr $2 SHCTX "${UNINSTKEY}" "Publisher"
   ReadRegStr $3 SHCTX "${WATCHMAN_OLD_KEY}" ""
