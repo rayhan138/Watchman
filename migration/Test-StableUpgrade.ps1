@@ -86,12 +86,14 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class WatchmanBaseline {
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string name, string title);
+    // PowerShell converts $null to an empty string for string parameters. Pass
+    // a null pointer so the class lookup accepts Watchman's nonempty title.
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] public static extern IntPtr FindWindowW(string name, IntPtr title);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint process);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
 }
 '@
-$window = [WatchmanBaseline]::FindWindow('WatchmanWindowClass',$null)
+$window = [WatchmanBaseline]::FindWindowW('WatchmanWindowClass',[IntPtr]::Zero)
 [uint32]$owner = 0
 $null = [WatchmanBaseline]::GetWindowThreadProcessId($window,[ref]$owner)
 Require ($owner -eq $oldProcess.Id) 'Could not identify the installed baseline window'
@@ -160,7 +162,7 @@ if ($rc1) {
     Require ($restarted.Id -ne $oldProcess.Id -and $restarted.Path -eq $app) 'Wrong Watchman process restarted'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     do {
-        $window = [WatchmanBaseline]::FindWindow('WatchmanWindowClass',$null)
+        $window = [WatchmanBaseline]::FindWindowW('WatchmanWindowClass',[IntPtr]::Zero)
         $null = [WatchmanBaseline]::GetWindowThreadProcessId($window,[ref]$owner)
         if ($owner -eq $restarted.Id) { break }
         Start-Sleep -Milliseconds 200
