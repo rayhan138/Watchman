@@ -88,4 +88,10 @@ git diff --cached
 git commit -m "Keep wide floating monitor readings inside the card"
 ```
 
-Push only to the agreed remote and branch. Open a pull request with the [review template](../.github/PULL_REQUEST_TEMPLATE.md) and link the issue. The [Windows workflow](../.github/workflows/build-windows.yml) checks pull requests targeting `main`. Release signing and publication are separate maintainer tasks.
+Push only to the agreed remote and branch. Open a pull request with the [review template](../.github/PULL_REQUEST_TEMPLATE.md) and link the issue.
+
+### When will GitHub build the app?
+
+Pull requests to `main` that change only Markdown files (`.md`) skip the [Windows build](../.github/workflows/build-windows.yml). For a README or guide edit, preview the page, check links and verify any instructions you changed. An empty checks list is expected for these edits.
+
+If the same pull request also changes a source file, installer script, image or any other non-Markdown file, the Windows build runs. GitHub considers the whole pull request, so a final README edit on a code branch can still trigger a build. Manual builds and release verification remain available.
