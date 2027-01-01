@@ -1,165 +1,67 @@
+<p align="center">
+  <img width="600" alt="Monitor your bandwidth with Watchman" src="https://github.com/user-attachments/assets/129137cc-38f1-4f77-bb13-f30b0d50d0c9" />
+</p>
 
+# Watchman for Windows
 
-<img width="600" height="200" alt="Monitor your bandwidth" src="https://github.com/user-attachments/assets/129137cc-38f1-4f77-bb13-f30b0d50d0c9" />
+See what’s using your connection, how much data you’ve used and whether your network is healthy. Watchman puts live speeds next to the Windows system tray and keeps your traffic history on your PC.
 
+**[Download Watchman 2.0.3 for Windows x64](https://github.com/rayhan138/Watchman/releases/download/v2.0.3/Watchman_2.0.3_x64-setup.exe)** · [Latest release](https://github.com/rayhan138/Watchman/releases/latest) · [Website](https://watchman.blinkeye.app/) · [Discord](https://discord.gg/RSrx4zs2Hh)
 
+**30-day trial · No automatic charge · One-time Premium purchase**
 
+<img alt="A preview of the Watchman interface on Windows" src="https://github.com/user-attachments/assets/35214cd2-1dcc-494c-894c-d68bbc74a0dd" />
 
+## Get started
 
+1. **Install or update.** Run the Windows x64 installer. If you already use Watchman, accept the in-app update or choose **Exit** from the tray menu before running the installer. You can keep your settings and history.
+2. **Go online for the first check.** Your 30 days start when that check succeeds. Open **Settings → Quick tour** for a walkthrough.
+3. **Pick a connection.** In **Settings → General**, leave the network adapter on Auto to follow Windows, or select the adapter you want to measure.
+4. **Choose what stays on screen.** Open **Settings → Taskbar** for a compact readout or **Settings → Floating** for a separate monitor. Save your changes. While monitoring, double-click the taskbar widget to open **Data**.
 
-# Watchman
+The standalone installer has no Windows code-signing certificate, so Windows may show an unknown publisher warning. The [2.0.3 release notes](https://github.com/rayhan138/Watchman/releases/tag/v2.0.3) include the installer’s SHA-256 checksum. Watchman verifies in-app updates separately with its own update signature.
 
-**Windows x64 · 2.0.3** — For everyday use, download the [latest published release](https://github.com/rayhan138/Watchman/releases/latest). Version 2.0.3 includes a 30-day trial and optional one-time Premium purchase under **Settings → License**. Existing license holders can enter their key there.
+## Find the right view
 
-Watchman is a lightweight Windows network monitor that helps you see what your PC is doing with your internet in real time.
+| I want to… | Where to go | What to look for |
+| --- | --- | --- |
+| Check my connection at a glance | **Dashboard** | Live download and upload speeds, session totals, usage snapshot, CPU, RAM and GPU readings. |
+| See how much data I used | **Data** | Today, the last seven days, a month or a year. Set a monthly limit to track your usage. |
+| Identify a busy application | **Apps** | Live rates, session totals and connections. Right-click an entry to copy its name, locate its file when available or search online. |
+| Investigate a slow connection | **Network** | Latency, jitter, packet loss, adapter details and an optional M-Lab speed test. |
+| Run diagnostics or save a report | **Tools** | Troubleshoot connectivity, check for updates or export saved traffic history to CSV. |
+| Customize Watchman | **Settings** | Choose Light, Dark or Auto, configure alerts and widgets, or manage your license. |
 
-It shows live download and upload speed, per-app bandwidth activity, traffic history, connection health, system usage, and a compact taskbar widget in one clean desktop app.
+**Why can the numbers differ?** Dashboard traffic follows your selected adapter. Apps shows session activity across captured adapters. Windows requires administrator rights for live per-app transfer rates. If those readings are missing, the tray menu has a **Run as administrator** option. Hardware temperatures also depend on the sensors available on your PC.
 
-[Official Website](https://watchman.blinkeye.app/)  
-[Download Latest Release](https://github.com/rayhan138/Watchman/releases/latest)  
-[Join our Discord](https://discord.gg/RSrx4zs2Hh)
+## Trial and Premium
 
-## Screenshots
+You can buy Premium from the first day of the trial. Open **Settings → License** to see the current price. The 2.0.3 launch offer is **US$4.99 once**, with no subscription.
 
-<img width="1920" height="600" alt="Untitled design (62)" src="https://github.com/user-attachments/assets/35214cd2-1dcc-494c-894c-d68bbc74a0dd" />
+- **Buying for the first time** — Select **Buy Premium** to open Polar checkout in your browser. Your license key is sent to the purchase email address.
+- **Already have a key?** Select **Enter license key**, paste it and choose **Activate on this PC**. Keep the key private.
+- **When the trial ends** — Monitoring pauses until you activate Premium. Activation and periodic license checks require internet access.
 
+## Data and privacy
 
----
+Watchman uses a local SQLite database at `%APPDATA%\Watchman.Native\watchman.db` for history, charts and exports. To back up that history, exit Watchman from the tray first and copy the **Watchman.Native** folder somewhere private. For a readable report, use **Tools → Export CSV**.
 
-## Why Watchman?
+Upgrading from an older version? Watchman migrates supported SQLite history. It retains legacy `history.json` and `history.json.bak` files without importing them. See the [history and settings migration notes](migration/README.md#data-contract).
 
-Sometimes your internet feels slow, but it is not always clear what is using it in the background.
+Some features use the network. Watchman checks GitHub for updates, contacts its service for trial, licensing and offer information, and uses network probes to measure connection health. **Search online** sends the selected filename to Google. The optional **M-Lab speed test** uses substantial data and publishes your IP address, test time and results. Review the consent screen before starting a test.
 
-Watchman was built to make that easier to understand. It gives you a simple place to see your current network speed, which apps are active, how much data you have used, and whether your connection looks stable.
+## Help improve Watchman
 
-The goal is not to be a heavy network tool. Watchman is made to be small, useful, and easy to keep open while you work.
+You can help without writing code. Pick the guide that matches what you want to do.
 
----
+| Contribution | Start here |
+| --- | --- |
+| Report a bug, suggest a feature or correct a guide | [Contribution guide](CONTRIBUTING.md) |
+| Propose a theme, icon, layout or widget improvement | [Design guide](contributing/DESIGN.md) |
+| Reproduce a problem or verify a fix on Windows | [Testing guide](contributing/TESTING.md) |
+| Work on an approved native app or installer change | [Development guide](contributing/DEVELOPMENT.md) |
+| Report a security or privacy concern | [Private reporting instructions](SECURITY.md) |
 
-## Features
+The Windows app uses C++17, Win32, Direct2D and DirectWrite. Tauri tooling packages the native executable into a Windows installer. The current app lives in [`native/`](native/).
 
-- Live download and upload speed
-- Per-app network activity and connection count
-- Daily, weekly, monthly, and yearly traffic history
-- CPU, RAM, and GPU usage gauges
-- Connection health with latency, jitter, and packet loss
-- M-Lab speed test
-- CSV export for saved traffic history
-- Compact taskbar widget
-- Light, dark, and Windows system themes
-- Local-first data storage
-- Update checking
-
----
-
-## Download
-
-Download the latest Windows installer from the GitHub Releases page:
-
-[Download Watchman](https://github.com/rayhan138/Watchman/releases/latest)
-
-After installing, Watchman opens as a small desktop app and can also show a compact taskbar widget for quick monitoring.
-
----
-
-## Local Data Storage
-
-Watchman stores traffic history locally on your PC.
-
-Main history database:
-
-```text
-%APPDATA%\Watchman.Native\watchman.db
-```
-
-Example Windows path:
-
-```text
-C:\Users\<your-name>\AppData\Roaming\Watchman.Native\watchman.db
-```
-
-Watchman uses a local SQLite database for saved traffic history. This data is used for the Data tab, charts, and CSV export.
-
-The 2.0.0 migration keeps SQLite history from v1 and earlier native builds. Without a database it starts empty; it never imports `history.json` or `history.json.bak`. Those files are retained, and settings migration is unchanged. A completed native profile is not reset.
-
----
-
-## Privacy
-
-Watchman is designed as a local-first desktop app.
-
-- No account is required
-- No cloud dashboard is required
-- Traffic history is stored locally
-- The app does not need your personal login data
-- Update checks only contact the GitHub release channel
-
-Some Windows network information may come from system commands or Windows APIs. Watchman uses this information to show connection type, adapter details, speed, and connection health inside the app.
-
----
-
-## Development Setup
-
-On x64 Windows, install Visual Studio 2022 Desktop development with C++, the Windows SDK, and CMake. Build the native executable and tests:
-
-```powershell
-cmake -S native -B builds/native -A x64
-cmake --build builds/native --config Release
-ctest --test-dir builds/native -C Release --output-on-failure
-```
-
-Run `./migration/Build-Native.ps1` in PowerShell 7 with Rust, Node.js and the Windows build tools available. It builds and tests the native app, then creates `builds/staged/Watchman_2.0.3_x64-setup.exe`. Tauri packages the Windows executable and signature verifier without a WebView2 runtime. Read the [installer checks and supported upgrade paths](migration/RELEASE_CANDIDATE.md) before testing.
-
-`src/` and `src-tauri/` retain the v1 reference implementation. Do not run the v1 build command to produce v2 artifacts.
-
-## Contributing
-
-Contributions are welcome.
-
-You can help by:
-
-- Reporting bugs
-- Suggesting improvements
-- Improving the UI
-- Testing Watchman on different Windows versions
-- Improving documentation
-
-Basic contribution flow:
-
-```powershell
-git clone https://github.com/rayhan138/Watchman.git
-cd Watchman
-git checkout -b feature/your-change
-cmake -S native -B builds/native -A x64
-cmake --build builds/native --config Debug
-```
-
-After making changes, commit and push your branch, then open a pull request.
-
-Please keep changes focused and explain what problem your pull request solves.
-
----
-
-## Security
-
-If you find a security issue, please do not open a public GitHub issue with sensitive details.
-
-Report it privately instead.
-
-Suggested report details:
-
-- What happened
-- Steps to reproduce
-- Your Windows version
-- Watchman version
-- Any relevant screenshots or logs
-
----
-
-## License
-
-Watchman is licensed under the terms included in the repository license file.
-
-See:
-
-[LICENSE](./LICENSE.md)
+Watchman is published by **Dhoni Labs** under a [proprietary license](LICENSE.md). Public feedback and issue reports are welcome. Copying, modifying or redistributing project materials requires prior written permission from the copyright holder. Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
