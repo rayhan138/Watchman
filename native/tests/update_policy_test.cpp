@@ -1,4 +1,5 @@
 #include "update_policy.h"
+#include "version.h"
 #include "update_presentation.h"
 #include <iostream>
 #include <stdexcept>
@@ -13,6 +14,12 @@ std::string Feed(std::string tag = "v2.0.2", std::string extra = {}) {
         "\",\"draft\":false,\"prerelease\":false" + extra + "}";
 }
 void Test() {
+    constexpr Version shipped{WATCHMAN_VERSION_MAJOR, WATCHMAN_VERSION_MINOR, WATCHMAN_VERSION_PATCH, 0};
+    Check(VersionKey(shipped) == WATCHMAN_VERSION_TEXT, "Updater and app version mismatch");
+    Check(EvaluateResponse(200, Feed("v2.0.3"), shipped).status == Status::UpToDate, "Never offer 2.0.3 to itself");
+    Check(EvaluateResponse(200, Feed("v2.0.3"), Version{2, 0, 2, 0}).status == Status::Available,
+        "2.0.2 and RC1 must see stable 2.0.3");
+    Check(EvaluateResponse(200, Feed("v2.0.4"), shipped).status == Status::Available, "Offer the next stable patch");
     const Version current{2, 0, 1, 0};
     for (const auto* valid : {"0.0.0", "v2.0.2", "V2.0.2", "12.34.56.7", "65535.65535.65535.65535"})
         Check(ParseVersion(valid).has_value(), "Valid bounded numeric version rejected");

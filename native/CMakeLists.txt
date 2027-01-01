@@ -8,21 +8,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
     add_compile_options(/W4 /WX- /EHsc /std:c++17 /permissive-)
     add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000)
-    # Ship the C++ runtime inside Watchman so a tester does not need to install
+    # Ship the C++ runtime inside Watchman so a user does not need to install
     # the Visual C++ Redistributable separately.
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-# Package and executable must refer to the same candidate. Keep the updater's
-# stable comparison baseline in version.h until the final release.
+# The stable installer and executable must agree.
 set(package_path "${CMAKE_CURRENT_SOURCE_DIR}/../src-tauri/native-package.json")
 set(pin_path "${CMAKE_CURRENT_SOURCE_DIR}/packaging/watchman-production-public-key.txt")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${package_path}" "${pin_path}")
 file(READ "${package_path}" package)
 string(JSON WATCHMAN_PE_VERSION GET "${package}" version)
 string(JSON WATCHMAN_PUBLISHER GET "${package}" bundle publisher)
-if(NOT WATCHMAN_PE_VERSION STREQUAL "${PROJECT_VERSION}-rc.1" OR NOT WATCHMAN_PUBLISHER STREQUAL "Dhoni Labs")
-    message(FATAL_ERROR "Unexpected Watchman release candidate metadata")
+if(NOT WATCHMAN_PE_VERSION STREQUAL "${PROJECT_VERSION}" OR NOT WATCHMAN_PUBLISHER STREQUAL "Dhoni Labs")
+    message(FATAL_ERROR "Unexpected Watchman stable package metadata")
 endif()
 set(WATCHMAN_PE_NUMBERS "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
 file(READ "${pin_path}" issuer_key)
@@ -140,7 +139,7 @@ set(HEADERS
 list(APPEND SOURCES legacy_migration.cpp update.cpp)
 add_executable(Watchman WIN32 ${SOURCES} ${HEADERS} license_activation.cpp license_offer.cpp)
 target_include_directories(Watchman PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_compile_definitions(Watchman PRIVATE WATCHMAN_INSTALLED_TEST=1
+target_compile_definitions(Watchman PRIVATE WATCHMAN_INSTALLED=1
     WATCHMAN_LICENSE_ACTIVATION=1 WATCHMAN_PRODUCTION=1 WATCHMAN_ACTIVATION_PUBLIC_KEY="${issuer_key}")
 target_link_libraries(Watchman PRIVATE bcrypt.lib)
 
@@ -364,6 +363,11 @@ if(BUILD_TESTING)
         WATCHMAN_PROTOCOL_PROBE WATCHMAN_PROTOCOL_PROBE_MAJOR=2
         WATCHMAN_PROTOCOL_PROBE_MINOR=0 WATCHMAN_PROTOCOL_PROBE_PATCH=1)
     target_link_libraries(WatchmanUpdateProtocolProbeV201 PRIVATE crypt32 version shell32 ole32 winhttp)
+    add_executable(WatchmanUpdateProtocolProbeV202 update.cpp)
+    target_compile_definitions(WatchmanUpdateProtocolProbeV202 PRIVATE
+        WATCHMAN_PROTOCOL_PROBE WATCHMAN_PROTOCOL_PROBE_MAJOR=2
+        WATCHMAN_PROTOCOL_PROBE_MINOR=0 WATCHMAN_PROTOCOL_PROBE_PATCH=2)
+    target_link_libraries(WatchmanUpdateProtocolProbeV202 PRIVATE crypt32 version shell32 ole32 winhttp)
 
     add_executable(FloatingMonitorSettingsLayoutTest tests/floating_monitor_settings_layout_test.cpp)
     target_include_directories(FloatingMonitorSettingsLayoutTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -440,6 +444,7 @@ if(BUILD_TESTING)
         target_compile_definitions(InstalledProfileTest PRIVATE WATCHMAN_PRODUCTION=1)
         target_link_libraries(InstalledProfileTest PRIVATE advapi32 shell32 ole32 bcrypt crypt32 winhttp)
         add_test(NAME InstalledProfile COMMAND InstalledProfileTest)
+        add_test(NAME FirstLaunchFolderLock COMMAND InstalledProfileTest --folder-lock)
     endif()
 
     add_executable(NetworkTestProtocolTest tests/network_test_protocol_test.cpp)

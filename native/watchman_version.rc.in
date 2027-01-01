@@ -1,15 +1,11 @@
 #include <winver.h>
 
-// The UI reads the installed package's prerelease label from this resource.
+// Settings and the update checker read this stable version.
 1 VERSIONINFO
  FILEVERSION @WATCHMAN_PE_NUMBERS@
  PRODUCTVERSION @WATCHMAN_PE_NUMBERS@
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
-#if defined(WATCHMAN_INSTALLED_TEST) || defined(WATCHMAN_LICENSE_PREVIEW) || defined(WATCHMAN_LICENSE_ACTIVATION)
- FILEFLAGS VS_FF_PRERELEASE
-#else
  FILEFLAGS 0
-#endif
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
  FILESUBTYPE VFT2_UNKNOWN

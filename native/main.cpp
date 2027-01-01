@@ -34,7 +34,7 @@
 #include "window_lifecycle.h"
 #include "startup_diagnostics.h"
 #include "startup_registration.h"
-#ifdef WATCHMAN_INSTALLED_TEST
+#ifdef WATCHMAN_INSTALLED
 #include "legacy_migration.h"
 #endif
 #include "tray_registration.h"
@@ -1166,13 +1166,13 @@ bool AddTrayIcon(HWND hwnd) {
 void RemoveTrayIcon(HWND hwnd) {
 #ifdef WATCHMAN_STARTUP_RECOVERY_TESTING
     (void)hwnd;
-    return;
-#endif
+#else
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
     nid.uID = TRAY_ICON_ID;
     Shell_NotifyIconW(NIM_DELETE, &nid);
+#endif
 }
 
 void ShowFloatingMonitorContextMenu(HWND owner_hwnd, POINT position) {
@@ -1556,7 +1556,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
         for (int index = 0; index < argument_count; ++index) arguments.emplace_back(argv[index]);
         LocalFree(argv);
     }
-#ifdef WATCHMAN_INSTALLED_TEST
+#ifdef WATCHMAN_INSTALLED
     if (std::find(arguments.begin(), arguments.end(), L"--uninstall-cleanup") != arguments.end()) {
         const auto result = WatchmanStartup::ApplyForCurrentUser({0, false, false, {}});
         return result.error ? 2 : 0;
@@ -1609,13 +1609,15 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
         return 1;
     }
 
-#ifdef WATCHMAN_INSTALLED_TEST
-    // The official migration returns immediately for an existing v2 profile.
+#ifdef WATCHMAN_INSTALLED
+    // Migration-only mode exercises the same profile conversion without starting services.
+    const bool migrate_only = std::find(arguments.begin(), arguments.end(), L"--migrate-only") != arguments.end();
     try { PrepareNativeProfile(); }
     catch (const std::exception& error) {
-        MessageBoxA(nullptr, error.what(), "Watchman could not prepare this profile. Original files retained.", MB_ICONERROR);
+        if (!migrate_only) MessageBoxA(nullptr, error.what(), "Watchman could not prepare this profile. Original files retained.", MB_ICONERROR);
         return 2;
     }
+    if (migrate_only) return 0;
 #endif
     // Record only after owning the guard: duplicate launches must not open a
     // competing stream and overwrite the running instance's transition log.

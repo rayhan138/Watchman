@@ -5,6 +5,7 @@
 #include <fstream>
 #include <memory>
 #include "history_files.h"
+#include "profile_commit.h"
 #include "sqlite3.h"
 #include "scoped_handle.h"
 #include "third_party/nlohmann/json.hpp"
@@ -191,5 +192,5 @@ void PrepareNativeProfile()
     marker << "2.0.0\n";
     marker.close();
     require(marker.good(), "Cannot commit migration marker");
-    fs::rename(stage, output);
+    Watchman::CommitProfileDirectory(stage, output, Sleep);
 }

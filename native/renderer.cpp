@@ -28,7 +28,7 @@
 #include "widget_compositor.h"
 #include "resource.h"
 #include "app_version.h"
-#ifdef WATCHMAN_INSTALLED_TEST
+#ifdef WATCHMAN_INSTALLED
 #include "update.h"
 #endif
 #include "update_preferences.h"
@@ -1469,7 +1469,7 @@ HRESULT AppRenderer::CreateDeviceIndependentResources() {
 
     if (FAILED(hr = SettingsText::ConfigureThemeChoice(format_settings_version_)) ||
         FAILED(hr = format_settings_version_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER))) return hr;
-#if defined(WATCHMAN_TASKBAR_PREVIEW) && !defined(WATCHMAN_INSTALLED_TEST)
+#if defined(WATCHMAN_TASKBAR_PREVIEW) && !defined(WATCHMAN_INSTALLED)
     const std::wstring version_label = L"TEST " + WatchmanVersion::Label();
 #else
     const auto& version_label = WatchmanVersion::Label();
@@ -1982,7 +1982,7 @@ void AppRenderer::OfferUpdatePrompt(bool interactive, bool force) {
 
 void AppRenderer::OpenUpdateDownload(HWND hwnd) {
     if (!update_notice_.Available()) return;
-#ifdef WATCHMAN_INSTALLED_TEST
+#ifdef WATCHMAN_INSTALLED
     // Only the installed package ships the pinned release verifier.
     update_download_error_.clear();
     CheckForUpdate(hwnd);
@@ -7455,7 +7455,7 @@ void AppRenderer::DrawSettingsModal(D2D1_SIZE_F rt_size, const DashboardSnapshot
 
     settings_version_layout_->SetMaxWidth(header.version_text.right - header.version_text.left);
     settings_version_layout_->SetMaxHeight(header.version_text.bottom - header.version_text.top);
-#if defined(WATCHMAN_TASKBAR_PREVIEW) && !defined(WATCHMAN_INSTALLED_TEST)
+#if defined(WATCHMAN_TASKBAR_PREVIEW) && !defined(WATCHMAN_INSTALLED)
     const auto version_label_length = static_cast<UINT32>(WatchmanVersion::Label().size() + 5);
 #else
     const auto version_label_length = static_cast<UINT32>(WatchmanVersion::Label().size());

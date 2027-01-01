@@ -4,6 +4,7 @@ trap { Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Import-Module "$PSScriptRoot/StartupAcceptance.psm1" -Force
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'This upgrade test requires a disposable hosted runner.' }
 $version = (Get-Content src-tauri/native-package.json -Raw | ConvertFrom-Json).version
 if (!$Setup) { $Setup = "builds/staged/Watchman_${version}_x64-setup.exe" }
 function Require($ok,$message){ if (!$ok) { throw $message } }
@@ -13,7 +14,7 @@ function Entry {
     $rows[0]
 }
 function Wait-App($file, $argsList) {
-    $process = Start-Process -FilePath $file -ArgumentList $argsList -PassThru
+    $process = Start-Process -FilePath $file -WindowStyle Hidden -ArgumentList $argsList -PassThru
     Require ($process.WaitForExit(120000)) "Timed out: $file"
     Require ($process.ExitCode -eq 0) "Failed ($($process.ExitCode)): $file"
 }
@@ -48,15 +49,18 @@ Require ($null -eq (Get-WatchmanStartupTask)) 'A Task Scheduler registration exi
 $legacyStartup = "$app --minimized"
 New-ItemProperty $runKey -Name Watchman -Value $legacyStartup -PropertyType String -Force | Out-Null
 Require ((Get-WatchmanRunCommand) -ieq $legacyStartup) 'Could not seed the exact unquoted Tauri v1 Run command'
+# The external probe cannot exit the old Tauri process for us. Stop only this fixture.
+$v1.Kill()
+Require ($v1.WaitForExit(15000)) 'Could not stop the disposable v1 app'
 # The v1 updater uses the passive/update/restart contract; wait for installer, not its restarted child.
 if ($ProtocolProbe) { Wait-App $ProtocolProbe '--install' } else { Wait-App $Setup '/P /UPDATE /R' }
 Require ($v1.HasExited) 'Old app did not stop'
 $new = Entry
 Require ($oldEntryPath -eq $new.PSPath -and $new.DisplayName -eq 'Watchman' -and $new.DisplayVersion -eq $version) 'Uninstall identity/version changed'
-Require ($new.Publisher -ceq 'Noman Dhoni') 'Installed apps publisher is not exactly Noman Dhoni'
+Require ($new.Publisher -ceq 'Dhoni Labs') 'Installed apps publisher is not exactly Dhoni Labs'
 $installPath = $new.InstallLocation.Trim('"')
 Require ($installPath -eq $oldInstallPath -and (Split-Path $new.UninstallString.Trim('"')) -eq $oldInstallPath) 'Custom install path was not preserved'
-$locationKey = Get-Item 'HKLM:\SOFTWARE\Noman Dhoni\Watchman'
+$locationKey = Get-Item 'HKLM:\SOFTWARE\Dhoni Labs\Watchman'
 Require ($locationKey.GetValue('') -eq $installPath) 'New publisher install-location key was not saved'
 $locationKey.Close()
 $legacyLocationKey = Get-Item 'HKLM:\SOFTWARE\blinkeye\Watchman'
@@ -65,7 +69,7 @@ $legacyLocationKey.Close()
 $defaultInstall = Join-Path $env:ProgramFiles 'Watchman'
 if ($defaultInstall -ne $installPath) { Require (!(Test-Path (Join-Path $defaultInstall 'watchman.exe'))) 'Update created a duplicate default-path installation' }
 $installedInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($app)
-Require ($installedInfo.CompanyName -ceq 'Noman Dhoni') 'Executable CompanyName is not exactly Noman Dhoni'
+Require ($installedInfo.CompanyName -ceq 'Dhoni Labs') 'Executable CompanyName is not exactly Dhoni Labs'
 Require ($installedInfo.FileVersion -ceq $version -and $installedInfo.ProductVersion -ceq $version) 'Executable PE version metadata does not match the candidate version'
 Require ((Get-FileHash $app).Hash -eq (Get-Content builds/staged/Watchman.exe.sha256).Trim()) 'Installed executable is not the MSVC build'
 $baseline = "$env:RUNNER_TEMP/watchman-v1-baseline/Watchman_1.0.5_x64-setup.exe"

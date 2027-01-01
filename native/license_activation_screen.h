@@ -180,10 +180,10 @@ public:
         using WatchmanActivation::TrialState;
         if (CanBuy()) {
 #ifdef WATCHMAN_CHECKOUT_REHEARSAL
-            const Button buy{Action::Buy, L"Test checkout  ·  " + offer.Price()};
+            const Button buy{Action::Buy, L"Test checkout  \u00B7  " + offer.Price()};
             const auto notice = checkout_notice_.empty() ? L"Use a test card only. No real charge." : checkout_notice_;
 #else
-            const Button buy{Action::Buy, L"Buy Premium  ·  " + offer.Price()};
+            const Button buy{Action::Buy, L"Buy Premium  \u00B7  " + offer.Price()};
             const auto notice = checkout_notice_.empty() ? L"Pay once through Polar in your browser." : checkout_notice_;
 #endif
             if (TrialActive()) {

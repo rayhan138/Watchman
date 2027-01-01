@@ -1,118 +1,116 @@
-name: Stage signed Windows candidate (no publication)
+name: Stage Watchman 2.0.3 updater and verify upgrades (no publication)
 on:
   workflow_dispatch:
-    inputs:
-      existing_run:
-        description: 'Optional: retest a signed artifact from an earlier successful v2.0.2 staging run, without rebuilding or signing'
-        required: false
-        type: string
+
 permissions:
   contents: read
+
 jobs:
-  stage:
-    if: inputs.existing_run == ''
+  build:
+    if: github.repository == 'rayhan138/Watchman' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-windows.yml
+
+  sign:
+    needs: build
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-        with: {persist-credentials: false}
-      - name: Build and test the native v2.0.2 application and installer
-        run: ./migration/Build-Native.ps1
-      - name: Sign the final v2.0.2 installer
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Watchman-2.0.3-windows-x64
+          path: builds/staged
+      - name: Verify the tested installer and prepare the pinned signing tool
+        shell: pwsh
+        run: |
+          $file = 'builds/staged/Watchman_2.0.3_x64-setup.exe'
+          $hash = (Get-FileHash -LiteralPath $file).Hash
+          if ((Get-Content "$file.sha256" -Raw).Trim() -cne "$hash  Watchman_2.0.3_x64-setup.exe") {
+            throw 'Installer bytes differ from the tested bundle'
+          }
+          npm.cmd ci --ignore-scripts --no-audit --no-fund
+      - name: Sign the tested bytes for the in-app updater
+        shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: ./node_modules/.bin/tauri.cmd signer sign builds/staged/Watchman_2.0.2_x64-setup.exe
-      - name: Verify signed bytes and create an offline staged feed
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Updater signing key unavailable' }
+          $setup = 'builds/staged/Watchman_2.0.3_x64-setup.exe'
+          & ./node_modules/.bin/tauri.cmd signer sign $setup *> $null
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path "$setup.sig")) { throw 'Updater signing failed' }
+      - name: Verify the update signature and generate the offline manifest
+        shell: pwsh
         run: ./migration/New-StagedFeed.ps1 builds/staged
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: watchman-2.0.2-staged
+          name: watchman-2.0.3-staged
           path: builds/staged/
           if-no-files-found: error
 
-  upgrade-from-v1:
-    name: Independent v1.0.5 to v2.0.2 upgrade
-    needs: stage
-    if: ${{ !cancelled() && (needs.stage.result == 'success' || (inputs.existing_run != '' && needs.stage.result == 'skipped')) }}
-    permissions:
-      actions: read
-      contents: read
+  upgrade:
+    needs: sign
+    name: Test signed upgrade from ${{ matrix.baseline }}
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - baseline: '1.0.5'
+            probe: WatchmanUpdateProtocolProbe
+          - baseline: '2.0.0'
+            probe: WatchmanUpdateProtocolProbeV2
+          - baseline: '2.0.1'
+            probe: WatchmanUpdateProtocolProbeV201
+          - baseline: '2.0.2'
+            probe: WatchmanUpdateProtocolProbeV202
     steps:
-      - uses: actions/checkout@v4
-        with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: watchman-2.0.2-staged
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: watchman-2.0.3-staged
           path: builds/staged
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.existing_run || github.run_id }}
-      - name: Install genuine signed v1.0.5 and build the isolated updater probe
+      - name: Install a verified baseline on the disposable runner
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          BASELINE: ${{ matrix.baseline }}
         run: |
-          ./migration/Test-LegacyInstall.ps1 -NonDefaultPath
-          cmake -S native -B builds/native -A x64 -DBUILD_TESTING=ON
-          cmake --build builds/native --config Release --target WatchmanUpdateProtocolProbe
-      - name: Verify exact staged bytes, migrate v1 startup/history, and test rollback
-        run: ./migration/Test-Staging.ps1 -CurrentVersion 1.0.5 -ProbePath builds/native/Release/WatchmanUpdateProtocolProbe.exe -UpgradeScript migration/Test-Upgrade.ps1
-
-  upgrade-from-v2:
-    name: Independent v2.0.0 to v2.0.2 upgrade
-    needs: stage
-    if: ${{ !cancelled() && (needs.stage.result == 'success' || (inputs.existing_run != '' && needs.stage.result == 'skipped')) }}
-    permissions:
-      actions: read
-      contents: read
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
-        with:
-          name: watchman-2.0.2-staged
-          path: builds/staged
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.existing_run || github.run_id }}
-      - name: Install and verify genuine v2.0.0 at a custom path
+          switch ($env:BASELINE) {
+            '1.0.5' { ./migration/Test-LegacyInstall.ps1 -NonDefaultPath }
+            '2.0.0' { ./migration/Test-StableInstall.ps1 -NonDefaultPath }
+            '2.0.1' { ./migration/Test-CurrentStableInstall.ps1 -NonDefaultPath -Version 2.0.1 }
+            '2.0.2' { ./migration/Test-CurrentStableInstall.ps1 -Version 2.0.2 }
+            default { throw 'Unexpected baseline' }
+          }
+      - name: Verify update, restart, history and settings on the disposable runner
+        shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: ./migration/Test-StableInstall.ps1 -NonDefaultPath
-      - name: Build the isolated v2.0.0 updater probe
+          BASELINE: ${{ matrix.baseline }}
+          PROBE: ${{ matrix.probe }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cmake -S native -B builds/native -A x64 -DBUILD_TESTING=ON
-          cmake --build builds/native --config Release --target WatchmanUpdateProtocolProbeV2
-      - name: Verify exact staged bytes, update identity, and native profile continuity
-        run: ./migration/Test-Staging.ps1 -CurrentVersion 2.0.0 -ProbePath builds/native/Release/WatchmanUpdateProtocolProbeV2.exe -UpgradeScript migration/Test-StableUpgrade.ps1 -UpgradeBaselineVersion 2.0.0
-
-  upgrade-from-v201:
-    name: Independent v2.0.1 to v2.0.2 upgrade
-    needs: stage
-    if: ${{ !cancelled() && (needs.stage.result == 'success' || (inputs.existing_run != '' && needs.stage.result == 'skipped')) }}
-    permissions:
-      actions: read
-      contents: read
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
-        with:
-          name: watchman-2.0.2-staged
-          path: builds/staged
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.existing_run || github.run_id }}
-      - name: Install and verify the immutable public v2.0.1 stable baseline
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ./migration/Test-CurrentStableInstall.ps1 -NonDefaultPath
-      - name: Build the isolated v2.0.1 updater probe
-        run: |
-          cmake -S native -B builds/native -A x64 -DBUILD_TESTING=ON
-          cmake --build builds/native --config Release --target WatchmanUpdateProtocolProbeV201
-      - name: Verify exact staged bytes, update identity, and native profile continuity
-        run: ./migration/Test-Staging.ps1 -CurrentVersion 2.0.1 -ProbePath builds/native/Release/WatchmanUpdateProtocolProbeV201.exe -UpgradeScript migration/Test-StableUpgrade.ps1 -UpgradeBaselineVersion 2.0.1
+          cmake --build builds/native --config Release --target $env:PROBE
+          $path = "builds/native/Release/$($env:PROBE).exe"
+          # Keep these disposable installations from starting real trials. Only
+          # the separate test updater needs to access the temporary local feed.
+          $entries = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Watchman')
+          if ($entries.Count -ne 1) { throw 'Expected a single Watchman installation' }
+          $app = Join-Path ($entries[0].InstallLocation.Trim('"')) 'watchman.exe'
+          if (!(Test-Path -LiteralPath $app -PathType Leaf)) { throw 'Expected an installed Watchman baseline' }
+          $rule = New-NetFirewallRule -DisplayName 'Watchman upgrade test only' -Direction Outbound -Program $app -Action Block -Profile Any
+          try {
+            if ($env:BASELINE -eq '1.0.5') {
+              ./migration/Test-Staging.ps1 -CurrentVersion $env:BASELINE -ProbePath $path
+            } else {
+              ./migration/Test-Staging.ps1 -CurrentVersion $env:BASELINE -ProbePath $path -UpgradeScript migration/Test-StableUpgrade.ps1 -UpgradeBaselineVersion $env:BASELINE
+            }
+          } finally {
+            $rule | Remove-NetFirewallRule
+          }

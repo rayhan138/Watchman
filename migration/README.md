@@ -1,4 +1,8 @@
-# Watchman v2.0.2 candidate: signed staging and gated promotion
+# Windows installer and migration
+
+For **2.0.3**, use the [build and verification guide](RELEASE_CANDIDATE.md). The following notes are the archived 2.0.2 procedure. Keep the old promotion workflows for their original versions only.
+
+## Archived v2.0.2 release notes
 
 v2.0.1 remains public stable Latest until v2.0.2 completes the signed staging gates and receives explicit promotion approval. The v2.0.0 and v2.0.1 tags, signed assets, and pinned updater trust remain unchanged. The v2.0.2 workflow stages an artifact only; this task stops at verified staging and does not publish stable Latest.
 

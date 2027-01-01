@@ -195,8 +195,8 @@ void verify(const fs::path &setup, const fs::path &sig, const std::array<unsigne
     UINT len = 0;
     check(size && GetFileVersionInfoW(setup.c_str(), 0, size, info.data()) &&
               VerQueryValueW(info.data(), L"\\", (void **)&v, &len) && len >= sizeof(*v) &&
-              v->dwSignature == 0xfeef04bd && v->dwProductVersionMS == MAKELONG(expected[1], expected[0]) &&
-              v->dwProductVersionLS == MAKELONG(0, expected[2]),
+              v->dwSignature == 0xfeef04bd && v->dwProductVersionMS == static_cast<DWORD>(MAKELONG(expected[1], expected[0])) &&
+              v->dwProductVersionLS == static_cast<DWORD>(MAKELONG(0, expected[2])),
           "Signed installer version does not match manifest");
 }
 int run(HWND owner, bool install)
