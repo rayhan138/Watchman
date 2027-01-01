@@ -3,7 +3,7 @@ param(
     [ValidateSet('1.0.5','2.0.0','2.0.1','2.0.2')][string]$CurrentVersion = '1.0.5',
     [string]$ProbePath = 'builds/native/Release/WatchmanUpdateProtocolProbe.exe',
     [string]$UpgradeScript = 'migration/Test-Upgrade.ps1',
-    [ValidateSet('2.0.0','2.0.1','2.0.2')][string]$UpgradeBaselineVersion
+    [ValidateSet('2.0.0','2.0.1','2.0.2','2.0.3-rc.1')][string]$UpgradeBaselineVersion
 )
 trap { Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; exit 1 }
 $ErrorActionPreference = 'Stop'
@@ -33,7 +33,16 @@ certutil -f -addstore Root $cert
 $server = Start-Process python -WindowStyle Hidden -ArgumentList @('migration/staging_server.py', $dir, $cert, $key) -PassThru
 try {
     $probe = $ProbePath
-    Copy-Item migration/verify/target/release/watchman-verify-release.exe (Split-Path $probe) -Force
+    if ($UpgradeBaselineVersion -eq '2.0.3-rc.1') {
+        if ($CurrentVersion -ne '2.0.2') { throw 'RC1 uses the 2.0.2 stable comparison baseline' }
+        $verifier = "$env:ProgramFiles/Watchman/watchman-verify-release.exe"
+        if ((Get-FileHash $verifier).Hash -cne 'ACA056E3061B3D22F7FE21CA770CAE6E81B7710E2E9C465774C2D136E0543389') {
+            throw 'Expected the original RC1 verifier'
+        }
+    } else {
+        $verifier = 'migration/verify/target/release/watchman-verify-release.exe'
+    }
+    Copy-Item $verifier (Split-Path $probe) -Force
     function Probe($expected){
         $PSNativeCommandUseErrorActionPreference = $false
         $result = & $probe 2>&1
@@ -41,6 +50,7 @@ try {
     }
     Start-Sleep 2
     Probe 0
+    Write-Host 'The updater accepted the signed candidate from the temporary HTTPS feed.'
     New-Item "$dir/redirect-test" -ItemType File | Out-Null
     Probe 2
     Remove-Item "$dir/redirect-test"
@@ -54,6 +64,7 @@ try {
     $stream = [IO.File]::OpenWrite($asset); try { $stream.WriteByte(0) } finally { $stream.Dispose() }
     Probe 2
     Copy-Item $original $asset -Force
+    Write-Host 'Rejected unsafe redirect, missing platform, insecure URL, bad signature and changed installer. Equal version ignored.'
     # Real installed baseline; the staging probe launches the locked, verified candidate.
     if ($UpgradeBaselineVersion) {
         & $UpgradeScript -ProtocolProbe $probe -BaselineVersion $UpgradeBaselineVersion

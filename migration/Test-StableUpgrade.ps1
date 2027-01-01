@@ -2,7 +2,7 @@
 param(
     [string]$Setup,
     [string]$ProtocolProbe,
-    [ValidateSet('2.0.0','2.0.1','2.0.2')][string]$BaselineVersion = '2.0.0'
+    [ValidateSet('2.0.0','2.0.1','2.0.2','2.0.3-rc.1')][string]$BaselineVersion = '2.0.0'
 )
 trap { Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; exit 1 }
 $ErrorActionPreference = 'Stop'
@@ -11,7 +11,9 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 $version = (Get-Content src-tauri/native-package.json -Raw | ConvertFrom-Json).version
 if (!$Setup) { $Setup = "builds/staged/Watchman_${version}_x64-setup.exe" }
 $baselineFolder = if ($BaselineVersion -eq '2.0.0') { 'watchman-v2-baseline' } else { 'watchman-v' + $BaselineVersion.Replace('.', '') + '-baseline' }
-$baselinePublisher = if ($BaselineVersion -eq '2.0.0') { 'blinkeye' } else { 'Noman Dhoni' }
+$rc1 = $BaselineVersion -eq '2.0.3-rc.1'
+if ($rc1 -and !$ProtocolProbe) { throw 'RC1 rehearsal requires the signed updater path' }
+$baselinePublisher = if ($rc1) { 'Dhoni Labs' } elseif ($BaselineVersion -eq '2.0.0') { 'blinkeye' } else { 'Noman Dhoni' }
 $baseline = Join-Path $env:RUNNER_TEMP "$baselineFolder/Watchman_${BaselineVersion}_x64-setup.exe"
 Import-Module "$PSScriptRoot/StartupAcceptance.psm1" -Force
 function Require($ok,$message){ if (!$ok) { throw $message } }
@@ -71,9 +73,9 @@ $settingsBefore = Get-ItemProperty $settingsKey
 $startupBefore = Get-WatchmanRunCommand
 Require ($settingsBefore.Autostart -eq 1 -and $settingsBefore.Theme -eq 1 -and
     $settingsBefore.UnitModeBits -eq 1 -and $settingsBefore.DataLimitBytes -eq 9876543210) 'Could not seed representative native settings'
-if ($BaselineVersion -eq '2.0.2') {
+if ($rc1 -or $BaselineVersion -eq '2.0.2') {
     Assert-WatchmanStartupTask -Executable $app
-    Require ($null -eq $startupBefore) '2.0.2 failed to migrate Run to the sign-in task'
+    Require ($null -eq $startupBefore) 'Baseline failed to migrate Run to the sign-in task'
 } else {
     Require ($startupBefore -ceq $startup) 'Could not seed the per-user startup command'
     Require ($null -eq (Get-WatchmanStartupTask)) 'Unexpected sign-in task before update'
@@ -93,11 +95,28 @@ $window = [WatchmanBaseline]::FindWindow('WatchmanWindowClass',$null)
 [uint32]$owner = 0
 $null = [WatchmanBaseline]::GetWindowThreadProcessId($window,[ref]$owner)
 Require ($owner -eq $oldProcess.Id) 'Could not identify the installed baseline window'
+if ($rc1) {
+    # The real updater launches setup before requesting exit. Reproduce that ordering
+    # with a running RC1, without redirecting the released application's traffic.
+    $update = Start-Process $ProtocolProbe -ArgumentList '--install' -WindowStyle Hidden -PassThru
+    $limit = [DateTime]::UtcNow.AddSeconds(45)
+    $setupProcess = $null
+    do {
+        if ($update.HasExited) { throw "Updater stopped before setup (exit $($update.ExitCode))" }
+        $setupProcess = Get-Process -Name "Watchman_${version}_x64-setup" -ErrorAction SilentlyContinue
+        if (!$setupProcess) { Start-Sleep -Milliseconds 50 }
+    } while (!$setupProcess -and [DateTime]::UtcNow -lt $limit)
+    Require (@($setupProcess).Count -eq 1 -and !$oldProcess.HasExited) 'No live RC1 to installer handoff'
+    Require ((Get-FileHash -LiteralPath $setupProcess.Path).Hash -ceq (Get-FileHash $Setup).Hash) 'Launched installer differs from the tested bundle'
+    Write-Host 'RC1 was running when the updater started the exact verified installer.'
+}
 Require ([WatchmanBaseline]::PostMessageW($window,32782,0,0)) 'Could not request a graceful exit'
 Require ($oldProcess.WaitForExit(30000)) 'Baseline failed to exit'
 
 # The staging probe verifies the exact signed candidate and launches it through its real updater path.
-if ($ProtocolProbe) { Wait-App $ProtocolProbe '--install' } else { Wait-App $Setup '/P /UPDATE /R' }
+if ($rc1) {
+    Require ($update.WaitForExit(125000) -and $update.ExitCode -eq 0) 'The signed update did not finish'
+} elseif ($ProtocolProbe) { Wait-App $ProtocolProbe '--install' } else { Wait-App $Setup '/P /UPDATE /R' }
 Require ($oldProcess.HasExited) "Released v$BaselineVersion process did not stop for update"
 $new = Entry
 Require ($new.PSPath -eq $oldEntryPath -and $new.DisplayName -eq 'Watchman' -and $new.DisplayVersion -eq $version) 'Uninstall identity/version changed'
@@ -123,10 +142,32 @@ Require ($installedInfo.CompanyName -ceq 'Dhoni Labs') 'Executable CompanyName i
 Require ($installedInfo.FileVersion -ceq $version -and $installedInfo.ProductVersion -ceq $version) 'Executable PE version metadata is not the candidate version'
 Require ((Get-FileHash $app).Hash -eq (Get-Content builds/staged/Watchman.exe.sha256).Trim()) 'Installed executable is not the MSVC build'
 
-& (Join-Path (Split-Path $app) 'watchman-verify-release.exe') $baseline "${baseline}.minisig"
-Require ($LASTEXITCODE -eq 0) "Could not re-verify the unmodified released v$BaselineVersion baseline with the shipped public key"
+$installedVerifier = Join-Path (Split-Path $app) 'watchman-verify-release.exe'
+if ($rc1) {
+    # RC1 was an unsigned Actions build. Verify the signed update again with the new verifier.
+    $signature = Join-Path $env:RUNNER_TEMP 'watchman-203.minisig'
+    [IO.File]::WriteAllBytes($signature, [Convert]::FromBase64String((Get-Content "$Setup.sig" -Raw)))
+    & $installedVerifier $Setup $signature
+    Require ($LASTEXITCODE -eq 0) 'Updated verifier rejected the candidate'
+} else {
+    & $installedVerifier $baseline "${baseline}.minisig"
+    Require ($LASTEXITCODE -eq 0) "Could not re-verify the unmodified released v$BaselineVersion baseline with the shipped public key"
+}
 for ($i=0; $i -lt 60 -and @(Get-Process watchman -ErrorAction Ignore).Count -ne 1; $i++) { Start-Sleep 1 }
 Require (@(Get-Process watchman -ErrorAction Ignore).Count -eq 1) 'Expected exactly one restarted Watchman process'
+if ($rc1) {
+    $restarted = Get-Process watchman
+    Require ($restarted.Id -ne $oldProcess.Id -and $restarted.Path -eq $app) 'Wrong Watchman process restarted'
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        $window = [WatchmanBaseline]::FindWindow('WatchmanWindowClass',$null)
+        $null = [WatchmanBaseline]::GetWindowThreadProcessId($window,[ref]$owner)
+        if ($owner -eq $restarted.Id) { break }
+        Start-Sleep -Milliseconds 200
+    } while (!$restarted.HasExited -and [DateTime]::UtcNow -lt $deadline)
+    Require ($owner -eq $restarted.Id -and !$restarted.HasExited) 'Updated Watchman did not create its main window'
+    Write-Host 'Verified a single restarted 2.0.3 window in the original install directory.'
+}
 $registrationReady = $false
 for ($i = 0; $i -lt 60; $i++) {
     if ((Test-WatchmanStartupTask -Executable $app) -and $null -eq (Get-WatchmanRunCommand)) {
