@@ -2,6 +2,8 @@ name: Build and test Watchman 2.0.3 for Windows
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
   workflow_dispatch:
   workflow_call:
 

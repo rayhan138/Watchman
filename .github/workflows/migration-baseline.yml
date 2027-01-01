@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'migration/**'
+      - '!migration/**/*.md'
       - '.github/workflows/migration-baseline.yml'
 permissions:
   contents: read
