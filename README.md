@@ -52,7 +52,7 @@ Some features use the network. Watchman checks GitHub for updates, contacts its 
 
 ## Help improve Watchman
 
-You can help without writing code. Pick the guide that matches what you want to do.
+You can help without writing code. [Choose an issue template](https://github.com/rayhan138/Watchman/issues/new/choose) to share feedback or pick the guide that matches what you want to do.
 
 | Contribution | Start here |
 | --- | --- |
